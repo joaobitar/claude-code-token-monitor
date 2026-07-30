@@ -1,6 +1,6 @@
 # Token Monitor Tests
 
-Automated tests for Claude Code Token Monitor v3.1 using **Pester v5**.
+Automated tests for Claude Code Token Monitor v3.5 using **Pester v5**. 58 tests.
 
 ## Quick start
 
@@ -43,7 +43,15 @@ Invoke-Pester -Path tests\Invoke-StatuslineMonitor.Tests.ps1 -Output Detailed
 
 - Tests never modify files in the real project. Each test suite creates its own
   temporary directory under `$env:TEMP` and cleans it up in `AfterAll`.
-- Threshold logic tests copy `statusline-monitor.ps1` into a temp directory so
-  `$PSScriptRoot` resolves to a controlled location for `threshold-state.json`.
+- Both the statusline and threshold suites copy `statusline-monitor.ps1` into a temp
+  `.claude/hooks/` so `$PSScriptRoot` resolves to a controlled location. That is what
+  keeps `threshold-state.json` out of the project — and what stops the developer's own
+  `monitor-config.json` (e.g. `show_cost: false`) from deciding whether a test passes.
+  The statusline suite writes its own config with every display field enabled.
+- `New-TestPayload.ps1` must mirror the real statusLine payload field names. It emits
+  `context_window_size`; a stale name there silently zeroes the budget and fails every
+  percentage, alert-level and threshold test at once.
+- The hooks sum `total_input_tokens` + `total_output_tokens` only — the `cache_*` fields
+  are already included in the former, so tests must not add them on top.
 - Test results are written to `tests\TestResults.xml` (NUnit XML format) for
   CI consumption.
