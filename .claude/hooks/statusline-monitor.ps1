@@ -162,6 +162,12 @@ function Format-Tokens($t) {
     return "$t"
 }
 
+# Budget always in k (e.g. 200k, 1000k) so the used/total pair reads on one scale
+function Format-Budget($t) {
+    if ($t -ge 1000) { return "$([int]($t/1000))k" }
+    return "$t"
+}
+
 # â”€â”€ Progress bar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 $barWidth = 20
 $filled   = [math]::Round($pct * $barWidth / 100)
@@ -186,6 +192,7 @@ $alert = if ($pct -ge 95) { "$e[31mCRIT$reset" } `
 
 $costStr = "`${0:F3}" -f $cost
 $tokStr  = Format-Tokens $tokensUsed
+if ($budgetTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $budgetTokens)" }
 
 $parts = @()
 if ($cfg.show_repo    -and $repo)   { $parts += "${bold}$e[33m${repo}$reset" }

@@ -111,7 +111,7 @@ Write-Host "[3/6] Writing hook scripts..." -ForegroundColor Yellow
 
 # ---- statusline-monitor.ps1 ----
 # Reads JSON from stdin, prints one status line.
-# Shows: repo (branch) | level [bar] pct% (tokens used) | 5h: Xtok (Y%) | Week: Xtok (Z%) | $cost | model
+# Shows: repo (branch) | level [bar] pct% (tokens used/window size) | 5h: Xtok (Y%) | Week: Xtok (Z%) | $cost | model
 @'
 [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -277,6 +277,12 @@ function Format-Tokens($t) {
     return "$t"
 }
 
+# Budget always in k (e.g. 200k, 1000k) so the used/total pair reads on one scale
+function Format-Budget($t) {
+    if ($t -ge 1000) { return "$([int]($t/1000))k" }
+    return "$t"
+}
+
 # ── Progress bar ───────────────────────────────────────────────────────────
 $barWidth = 20
 $filled   = [math]::Round($pct * $barWidth / 100)
@@ -301,6 +307,7 @@ $alert = if ($pct -ge 95) { "$e[31mCRIT$reset" } `
 
 $costStr = "`${0:F3}" -f $cost
 $tokStr  = Format-Tokens $tokensUsed
+if ($budgetTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $budgetTokens)" }
 
 $parts = @()
 if ($cfg.show_repo    -and $repo)   { $parts += "${bold}$e[33m${repo}$reset" }
@@ -705,7 +712,7 @@ Write-Host "  .claude/hooks/post-worktree-sync.ps1    <- copies monitor into new
 Write-Host "  .claude/commands/save-context.md        <- /save-context slash command"
 Write-Host ""
 Write-Host "Status bar format:"
-Write-Host "  repo (branch) | level [bar] pct% (Xtok) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
+Write-Host "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 Write-Host ""
 Write-Host "Thresholds: CONTEXT.md auto-saved when 70%, 85%, 95% of context is used"
 Write-Host "5h rate-limit alert: default 96% (configurable via rate_limit_5h_threshold_pct in monitor-config.json)"

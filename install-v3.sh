@@ -182,6 +182,15 @@ def fmt(t):
     if t >= 1000:    return f"{t//1000}k"
     return str(t)
 
+# Budget always in k (e.g. 200k, 1000k) so the used/total pair reads on one scale
+def fmt_budget(t):
+    if t >= 1000: return f"{t//1000}k"
+    return str(t)
+
+tok_str = fmt(tokens_used)
+if budget > 0:
+    tok_str = f"{tok_str}/{fmt_budget(budget)}"
+
 # String fields go through shlex.quote: eval'd by bash below, and real values
 # (e.g. model display names like "Claude Sonnet 5") contain spaces that would
 # otherwise be parsed as separate, unintended commands.
@@ -194,7 +203,7 @@ print(f"PROJECT_DIR={shlex.quote(project_dir)}")
 print(f"PCT_5H={pct_5h}")
 print(f"PCT_WEEK={pct_week}")
 print(f"RESET_STR={shlex.quote(reset_str)}")
-print(f"TOK_STR={shlex.quote(fmt(tokens_used))}")
+print(f"TOK_STR={shlex.quote(tok_str)}")
 PY
     )"
 elif command -v jq &>/dev/null; then
@@ -214,7 +223,11 @@ elif command -v jq &>/dev/null; then
     PCT_WEEK=$(echo "$raw" | jq -r '.rate_limits.seven_day.used_percentage // 0')
     RESETS_AT=$(echo "$raw" | jq -r '.rate_limits.five_hour.resets_at // 0')
     RESET_STR=$(date -d "@$RESETS_AT" +"%H:%M" 2>/dev/null || date -r "$RESETS_AT" +"%H:%M" 2>/dev/null || echo "?")
-    TOK_STR="${TOKENS_USED}"
+    if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
+        TOK_STR="${TOKENS_USED}/${BUDGET}"
+    else
+        TOK_STR="${TOKENS_USED}"
+    fi
 else
     exit 0
 fi
@@ -765,7 +778,7 @@ echo "  .claude/hooks/post-worktree-sync.sh    <- copies monitor into new EnterW
 echo "  .claude/commands/save-context.md       <- /save-context slash command"
 echo ""
 echo "Status bar format:"
-echo "  repo (branch) | level [bar] pct% (Xtok) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
+echo "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 echo ""
 echo "Thresholds: CONTEXT.md auto-saved when 70%, 85%, 95% of context is used"
 echo "5h rate-limit alert: default 96% (configurable via rate_limit_5h_threshold_pct in monitor-config.json)"

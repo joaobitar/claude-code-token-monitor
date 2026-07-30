@@ -87,14 +87,14 @@ seu-projeto/
 ## Display
 
 ```
-token_monitor (master) | ATN [##########----------] 73% (180k) | 5h: 45%  reset 14:30 | Week: 12% | $0.042 | Claude Sonnet 4.6
+token_monitor (master) | ATN [##########----------] 73% (146k/200k) | 5h: 45%  reset 14:30 | Week: 12% | $0.042 | Claude Sonnet 4.6
 ```
 
 | Campo | Chave config | Descrição |
 |-------|-------------|-----------|
 | `repo` | `show_repo` | Nome do repositório git |
 | `(branch)` | `show_branch` | Branch atual |
-| `FREE/OK/ATN/WARN/CRIT [bar] pct% (Xtok)` | `show_context` | Nível de alerta, barra e % da janela de contexto |
+| `FREE/OK/ATN/WARN/CRIT [bar] pct% (usados/total)` | `show_context` | Nível de alerta, barra, % da janela de contexto e tokens usados/tamanho da janela |
 | `5h: X%` | `show_5h` | Uso do rate limit de 5h |
 | `reset HH:MM` | `show_reset` | Horário de reset do rate limit |
 | `Week: X%` | `show_week` | Uso do rate limit semanal |
