@@ -11,7 +11,27 @@ BeforeAll {
     . "$PSScriptRoot\helpers\New-TestPayload.ps1"
 
     $ProjectRoot = Split-Path $PSScriptRoot -Parent
-    $Script:ScriptPath = Join-Path $ProjectRoot ".claude\hooks\statusline-monitor.ps1"
+    $RealScript  = Join-Path $ProjectRoot ".claude\hooks\statusline-monitor.ps1"
+
+    # Run a copy from a temp .claude/hooks/ so $PSScriptRoot resolves there:
+    # the script reads monitor-config.json and writes threshold-state.json next to
+    # itself, and the developer's own config (e.g. show_cost=false) must not decide
+    # what these tests see.
+    $Script:TmpBase   = Join-Path ([System.IO.Path]::GetTempPath()) "pester-statusline-$(Get-Random)"
+    $Script:TmpClaude = Join-Path $Script:TmpBase ".claude"
+    $TmpHooks         = Join-Path $Script:TmpClaude "hooks"
+    New-Item -ItemType Directory -Path $TmpHooks -Force | Out-Null
+
+    $Script:ScriptPath = Join-Path $TmpHooks "statusline-monitor.ps1"
+    Copy-Item -Path $RealScript -Destination $Script:ScriptPath
+    Copy-Item -Path (Join-Path $ProjectRoot ".claude\hooks\save-context.ps1") -Destination $TmpHooks
+
+    # Every display field on, so assertions test the script, not a local config
+    @{
+        show_repo = $true; show_branch = $true; show_context = $true; show_5h = $true
+        show_reset = $true; show_week = $true; show_cost = $true; show_model = $true
+        save_on_5h_threshold = $false; rate_limit_5h_threshold_pct = 96
+    } | ConvertTo-Json | Out-File (Join-Path $Script:TmpClaude "monitor-config.json") -Encoding UTF8 -Force
 
     # Helper: pipe JSON string to the script and capture stdout (ANSI stripped)
     function Invoke-StatuslineMonitor {
@@ -38,13 +58,29 @@ BeforeAll {
     }
 }
 
+AfterAll {
+    if ($Script:TmpBase -and (Test-Path $Script:TmpBase)) {
+        Remove-Item $Script:TmpBase -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Describe "statusline-monitor.ps1 - percentage calculation" {
 
     It "calculates 73% when tokens sum to 146000 of 200000 budget" {
-        $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 100000 -OutputTokens 20000 -CacheWriteTokens 16000 -CacheReadTokens 10000
+        # Cache tokens are deliberately left out of the sum: total_input_tokens
+        # already includes them, so the hook adds input + output only.
+        $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 126000 -OutputTokens 20000
         $json    = $payload | ConvertTo-Json -Depth 5
         $out     = Invoke-StatuslineMonitor -Json $json
         $out | Should -Match '73%'
+    }
+
+    It "ignores cache_* fields, which are already counted in total_input_tokens" {
+        # 120000/200000 = 60%; the 26000 cache tokens must not push it to 73%
+        $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 100000 -OutputTokens 20000 -CacheWriteTokens 16000 -CacheReadTokens 10000
+        $json    = $payload | ConvertTo-Json -Depth 5
+        $out     = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match '60%'
     }
 
     It "applies ceil so 170001/200000 = 86% (not 85%)" {
@@ -60,6 +96,31 @@ Describe "statusline-monitor.ps1 - percentage calculation" {
         $json    = $payload | ConvertTo-Json -Depth 5
         $out     = Invoke-StatuslineMonitor -Json $json
         $out | Should -Match '45%'
+    }
+}
+
+Describe "statusline-monitor.ps1 - token counter format" {
+
+    It "shows tokens used over context window size (146k/200k)" {
+        $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 126000 -OutputTokens 20000
+        $json    = $payload | ConvertTo-Json -Depth 5
+        $out     = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match '\(146k/200k\)'
+    }
+
+    It "formats a 1M window as 1000k, keeping both sides on the same scale" {
+        $payload = New-TestPayload -BudgetTokens 1000000 -InputTokens 140000 -OutputTokens 4000
+        $json    = $payload | ConvertTo-Json -Depth 5
+        $out     = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match '\(144k/1000k\)'
+    }
+
+    It "omits the window size when the payload has no context_window_size" {
+        $payload = New-TestPayload -BudgetTokens 0 -InputTokens 12000 -UsedPercentage 45
+        $json    = $payload | ConvertTo-Json -Depth 5
+        $out     = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match '\(12k\)'
+        $out | Should -Not -Match '12k/'
     }
 }
 

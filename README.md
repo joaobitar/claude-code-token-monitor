@@ -270,5 +270,5 @@ O installer remove o `threshold-state.json` existente, então os thresholds disp
 
 ---
 
-**Versão**: 3.4
+**Versão**: 3.5
 **Plataformas**: Windows (PowerShell), Linux/macOS (bash)

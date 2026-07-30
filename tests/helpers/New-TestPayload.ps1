@@ -14,9 +14,12 @@ function New-TestPayload {
         [string]$ProjectDir     = ""
     )
 
+    # context_window_size is the field the hooks read (not budget_tokens).
+    # The cache_* fields exist in the real payload but are NOT summed by the hooks:
+    # total_input_tokens already includes them.
     return @{
         context_window = @{
-            budget_tokens                = $BudgetTokens
+            context_window_size          = $BudgetTokens
             total_input_tokens           = $InputTokens
             total_output_tokens          = $OutputTokens
             cache_creation_input_tokens  = $CacheWriteTokens

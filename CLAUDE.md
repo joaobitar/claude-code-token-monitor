@@ -9,7 +9,7 @@ Sistema de monitoramento de tokens para Claude Code CLI. Instala hooks que:
 4. Disponibilizam o slash command `/save-context` para save manual
 5. Ao cruzar um limite configurável (default 96%) do rate limit de 5h, salvam `CONTEXT.md` e forçam Claude a avisar o usuário e perguntar sobre agendar reinício automático (Stop hook)
 
-**Versão atual**: 3.4 — testada em sessão real (Stop hook confirmado disparando `decision:block` de ponta a ponta), publicada.
+**Versão atual**: 3.5 — barra de status mostra tokens usados/tamanho da janela (`146k/200k`); suíte de testes voltou a passar (58/58) após o helper de payload ser alinhado ao campo `context_window_size`.
 
 ---
 
@@ -151,6 +151,16 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 3. Para testar o status bar manualmente, use `dump-statusline.ps1` para ver o payload real
 4. Para testar o threshold, edite temporariamente `threshold-state.json` para forçar um threshold a disparar
 5. Para testar o alerta de 5h isolado (sem esperar o rate limit real chegar em 96%): crie manualmente `.claude/pending-5h-alert.json` com `{"pct5h":97,"threshold":96,"resetsAt":0,"resetStr":"HH:MM"}` e rode `.claude\hooks\stop-hook.ps1` — deve imprimir o JSON `{"decision":"block","reason":"..."}` e apagar o arquivo
+
+### Suíte de testes (Pester)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
+```
+
+Regras dos testes:
+- `tests/helpers/New-TestPayload.ps1` monta o payload — mantenha os nomes de campo iguais aos do payload real (`context_window_size`, não `budget_tokens`). Divergência aqui faz todo teste de porcentagem passar a ver budget 0 e falhar em bloco.
+- Os testes que executam `statusline-monitor.ps1` copiam o script para um `.claude/hooks/` temporário com `monitor-config.json` próprio. Nunca rode o script do repo real numa asserção: `$PSScriptRoot` faria ele ler a config da máquina do dev (ex: `show_cost: false`) e escrever `threshold-state.json` no projeto.
 
 ### Diagnóstico do payload
 
