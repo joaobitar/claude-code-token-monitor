@@ -5,6 +5,7 @@
 .claude/statusline-dump.json
 .claude/save-done.txt
 .claude/pending-5h-alert.json
+.claude/worktrees/
 
 # Temporary files
 prompt.md
