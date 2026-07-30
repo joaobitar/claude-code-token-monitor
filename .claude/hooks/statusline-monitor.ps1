@@ -190,7 +190,9 @@ $alert = if ($pct -ge 95) { "$e[31mCRIT$reset" } `
     elseif ($pct -ge 20) { "$e[32m OK $reset" } `
     else                 { "$e[36mFREE$reset" }
 
-$costStr = "`${0:F3}" -f $cost
+# InvariantCulture: the -f operator would follow the machine locale and print
+# "$1,234" for 1.234 USD on pt-BR. The amount is USD, so the separator is a dot.
+$costStr = '$' + ([double]$cost).ToString("F3", [System.Globalization.CultureInfo]::InvariantCulture)
 $tokStr  = Format-Tokens $tokensUsed
 if ($budgetTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $budgetTokens)" }
 

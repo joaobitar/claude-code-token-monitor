@@ -53,17 +53,15 @@ Nada em andamento.
 
 ## Next Steps
 
-Nenhum item aberto. Candidatos futuros, nenhum confirmado pelo usuário:
-
-1. Alerta equivalente para o rate limit semanal (7 dias)
-2. Corrigir o mojibake de encoding em `.claude/commands/save-context.md`
-3. Formatação de custo independente de locale
+Nenhum item aberto. Candidato futuro, não confirmado pelo usuário: alerta equivalente para o rate limit semanal (7 dias).
 
 ## Known Issues
 
-- Formatação de custo (`$X.XXX`) usa separador decimal dependente da locale do PowerShell — em pt-BR sai `$1,234` para 1.234 USD. Pré-existente. Os testes contornam aceitando ponto ou vírgula.
-- `.claude/commands/save-context.md` tem mojibake de encoding em 15 linhas (acentos tipo `Ã©`). Pré-existente, fora de escopo até agora.
-- Resolvida nesta sessão a issue antiga de que `install-v3.sh` não criava `monitor-config.json` nem lia os toggles `show_*` — o instalador Unix faz as duas coisas hoje.
+Nenhuma aberta. Resolvidas nesta sessão:
+
+- **Mojibake em `.claude/commands/save-context.md`**: `install-v3.ps1` estava salvo sem BOM UTF-8, e PowerShell 5.1 lê `.ps1` sem BOM como ANSI — o here-string acentuado saía duplo-encodado. BOM adicionado, arquivo regenerado, teste de regressão no lugar (validado removendo o BOM e vendo falhar).
+- **Custo com separador decimal por locale**: o operador `-f` seguia a locale da máquina (`$1,234` em pt-BR). Trocado por `InvariantCulture`; os testes agora exigem ponto em vez de aceitar os dois.
+- **`install-v3.sh` não criava `monitor-config.json` nem lia os toggles `show_*`**: já resolvido antes desta sessão, entrada antiga removida.
 
 ---
 Last updated: 2026-07-30T00:00:00Z

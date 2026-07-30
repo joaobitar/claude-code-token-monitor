@@ -179,6 +179,9 @@ Regras dos testes:
 - Tratamento de erro silencioso com `try {} catch {}` — os hooks não devem quebrar o Claude Code
 - `Start-Process powershell -WindowStyle Hidden` para rodar save-context em background (não bloqueia o status bar)
 - Encoding de arquivos: sempre `-Encoding UTF8` no `Out-File`
+- **`install-v3.ps1` precisa manter o BOM UTF-8.** PowerShell 5.1 lê `.ps1` sem BOM como ANSI (Windows-1252): cada byte de um caractere acentuado vira um char separado e o `Out-File -Encoding UTF8` reencoda, produzindo mojibake (`obrigatórios` → `obrigatÃ³rios`) nos arquivos gerados. Foi assim que `.claude/commands/save-context.md` ficou corrompido até a v3.5. Se seu editor salvar sem BOM, o teste `writes accented text without mojibake` pega.
+- Texto acentuado dentro dos arquivos de teste deve ser construído por code point (`[char]0xF3`) — os `.Tests.ps1` não têm BOM, então um literal acentuado ali é lido errado e a asserção passa a testar o mojibake em vez de detectá-lo.
+- Formatação de números para exibição: use `InvariantCulture`, não o operador `-f`, que segue a locale da máquina (em pt-BR imprimia `$1,234` para 1.234 USD)
 
 ---
 

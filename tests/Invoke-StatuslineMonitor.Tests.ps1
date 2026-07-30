@@ -180,17 +180,23 @@ Describe "statusline-monitor.ps1 - cost display" {
         $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 10000 -TotalCostUsd 0.042
         $json    = $payload | ConvertTo-Json -Depth 5
         $out     = Invoke-StatuslineMonitor -Json $json
-        # The script uses PowerShell's -f format which respects system locale
-        # (e.g. "0.042" on en-US, "0,042" on pt-BR). Match either decimal separator.
-        $out | Should -Match '\$0[.,]042'
+        # Dot, not comma: the amount is USD and the script formats it with
+        # InvariantCulture, so a pt-BR machine must not print "$0,042"
+        $out | Should -Match '\$0\.042'
     }
 
     It "shows zero cost when not provided" {
         $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 10000
         $json    = $payload | ConvertTo-Json -Depth 5
         $out     = Invoke-StatuslineMonitor -Json $json
-        # Locale-agnostic: accept dot or comma as decimal separator
-        $out | Should -Match '\$0[.,]000'
+        $out | Should -Match '\$0\.000'
+    }
+
+    It "keeps the decimal separator locale-independent for large amounts" {
+        $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 10000 -TotalCostUsd 1.234
+        $json    = $payload | ConvertTo-Json -Depth 5
+        $out     = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match '\$1\.234'
     }
 }
 

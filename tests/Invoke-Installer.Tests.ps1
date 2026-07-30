@@ -94,6 +94,22 @@ Describe "install-v3.ps1 - slash command" {
     It "creates .claude/commands/save-context.md" {
         Join-Path $Script:TmpClean ".claude\commands\save-context.md" | Should -Exist
     }
+
+    It "writes accented text without mojibake" {
+        # install-v3.ps1 must keep its UTF-8 BOM: without it PowerShell 5.1 reads the
+        # script as ANSI and double-encodes the here-string, turning "obrigatórios"
+        # into "obrigatÃ³rios" in the generated file.
+        # Accented chars are built from code points on purpose: this test file has no
+        # BOM either, so a literal "ó" here would be misread and the test would assert
+        # on mojibake instead of catching it.
+        $oAcute   = [char]0xF3                        # ó
+        $mojibake = "obrigat" + [char]0xC3 + [char]0xB3 + "rios"   # obrigatÃ³rios
+        $cmd = Get-Content (Join-Path $Script:TmpClean ".claude\commands\save-context.md") -Raw -Encoding UTF8
+        $cmd | Should -Match "Passos obrigat${oAcute}rios"
+        # Contains(), not -Match: the latter is case-insensitive, so "Ã" would match
+        # the legitimate "ã" in "não" and fail on a perfectly good file.
+        $cmd.Contains($mojibake) | Should -BeFalse
+    }
 }
 
 Describe "install-v3.ps1 - .gitignore" {
