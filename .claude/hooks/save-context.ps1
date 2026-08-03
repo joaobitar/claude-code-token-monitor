@@ -1,15 +1,22 @@
-﻿# Shared save-context logic - called by pre-compact.ps1 and stop-hook.ps1
+﻿# Shared save-context logic - called by pre-compact.ps1 and by the statusline
+# fallback save. This script CANNOT see the conversation, so it can only ever
+# fill the git blocks. The prose sections are written by Claude itself, driven by
+# stop-hook.ps1; this script must therefore preserve any prose it finds instead of
+# flattening it back to placeholders.
 param(
     [string]$Trigger     = "manual",
     [string]$ProjectRoot = ""
 )
 
 if (-not $ProjectRoot) {
-    $ProjectRoot = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { (Get-Location).Path }
+    if ($PSScriptRoot)               { $ProjectRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent }
+    elseif ($env:CLAUDE_PROJECT_DIR) { $ProjectRoot = $env:CLAUDE_PROJECT_DIR }
+    else                             { $ProjectRoot = (Get-Location).Path }
 }
 
 $timestamp   = Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ"
 $projectName = Split-Path $ProjectRoot -Leaf
+$contextFile = Join-Path $ProjectRoot "CONTEXT.md"
 
 $gitLog = ""; $gitDiff = ""; $gitStatus = ""
 try {
@@ -17,6 +24,86 @@ try {
     $gitDiff   = (git -C $ProjectRoot diff HEAD --stat 2>$null) -join "`n"
     $gitStatus = (git -C $ProjectRoot status --short 2>$null) -join "`n"
 } catch {}
+
+# -- Prose sections: preserved from the existing file, placeholder if absent --
+$proseOrder = @(
+    "Current Status"
+    "In Progress"
+    "Technical Decisions"
+    "Relevant Files"
+    "Next Steps"
+    "Known Issues"
+)
+$placeholders = @{
+    "Current Status"      = "[What is working and completed this session]"
+    "In Progress"         = "[What was being developed - be specific: which file, which feature, where you stopped]"
+    "Technical Decisions" = "[Architecture choices and WHY - not just conclusions]"
+    "Relevant Files"      = "[Key files touched this session, one line of description each]"
+    "Next Steps"          = "1. [Most urgent - be concrete, e.g. ""Implement email validation in src/forms/UserForm.tsx""]`n2. [Second priority]`n3. [Third priority]"
+    "Known Issues"        = "[Bugs, technical debt, limitations]"
+}
+
+# A section counts as empty when every line is blank or a [bracketed] placeholder,
+# including numbered/bulleted placeholder lists. Markdown links and task items are
+# safe: "[text](url)" and "- [ ] item" do not end in "]".
+function Test-SectionEmpty {
+    param([string]$Body)
+    if (-not $Body) { return $true }
+    foreach ($line in ($Body -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -eq '')                     { continue }
+        if ($t -match '^\[.*\]$')          { continue }
+        if ($t -match '^\d+\.\s*\[.*\]$')  { continue }
+        if ($t -match '^[-*]\s*\[.*\]$')   { continue }
+        return $false
+    }
+    return $true
+}
+
+# Splits CONTEXT.md into "## Heading" -> body. Fenced blocks are skipped so a
+# commit subject starting with "##" inside the git blocks cannot open a section.
+function Get-ContextSections {
+    param([string]$Path)
+    $sections = @{}
+    if (-not (Test-Path $Path)) { return $sections }
+    try { $text = Get-Content $Path -Raw -Encoding UTF8 } catch { return $sections }
+    if (-not $text) { return $sections }
+
+    # Drop the generated footer so it does not end up inside the last section
+    $text = [regex]::Replace($text, '(?s)\r?\n---\r?\nLast updated:.*\z', '')
+
+    $current = $null
+    $inFence = $false
+    $buf     = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^\s*```') { $inFence = -not $inFence }
+        if (-not $inFence -and $line -match '^##\s+(.+?)\s*$') {
+            if ($current) { $sections[$current] = ($buf -join "`n") }
+            $current = $matches[1]
+            $buf.Clear()
+            continue
+        }
+        if ($current) { $buf.Add($line) }
+    }
+    if ($current) { $sections[$current] = ($buf -join "`n") }
+    return $sections
+}
+
+$existing  = Get-ContextSections -Path $contextFile
+$preserved = 0
+$prose     = [ordered]@{}
+foreach ($name in $proseOrder) {
+    $body = $null
+    if ($existing.ContainsKey($name)) { $body = $existing[$name] }
+    if (-not (Test-SectionEmpty -Body $body)) {
+        $prose[$name] = $body.Trim("`r", "`n")
+        $preserved++
+    } else {
+        $prose[$name] = $placeholders[$name]
+    }
+}
+
+$proseBlock = ($proseOrder | ForEach-Object { "## $_`n`n$($prose[$_])" }) -join "`n`n"
 
 @"
 ---
@@ -44,33 +131,18 @@ $gitDiff
 $gitStatus
 ``````
 
-## Current Status
-[What is working and completed this session]
-
-## In Progress
-[What was being developed - be specific: which file, which feature, where you stopped]
-
-## Technical Decisions
-[Architecture choices and WHY - not just conclusions]
-
-## Next Steps
-1. [Most urgent - be concrete, e.g. "Implement email validation in src/forms/UserForm.tsx"]
-2. [Second priority]
-3. [Third priority]
-
-## Known Issues
-[Bugs, technical debt, limitations]
+$proseBlock
 
 ---
 Last updated: $timestamp
 Generated by Claude Code Token Monitor ($Trigger)
-"@ | Out-File (Join-Path $ProjectRoot "CONTEXT.md") -Encoding UTF8 -Force
+"@ | Out-File $contextFile -Encoding UTF8 -Force
 
 $logDir = Join-Path $ProjectRoot ".claude"
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
-"[$timestamp] CONTEXT.md saved | trigger: $Trigger" | Add-Content (Join-Path $logDir "context-saves.log")
+"[$timestamp] CONTEXT.md saved | trigger: $Trigger | prose sections preserved: $preserved" | Add-Content (Join-Path $logDir "context-saves.log")
 
 # Write completion marker so statusline-monitor can display a notification
 (Get-Date -Format "HH:mm:ss") | Out-File (Join-Path $logDir "save-done.txt") -Encoding UTF8 -Force
 
-Write-Host "CONTEXT.md saved at $timestamp (trigger: $Trigger)"
+Write-Host "CONTEXT.md saved at $timestamp (trigger: $Trigger, $preserved prose sections preserved)"

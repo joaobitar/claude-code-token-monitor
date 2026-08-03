@@ -26,7 +26,7 @@ $pct     = [Math]::Max($calcPct, $apiPct)
 $cost  = if ($null -ne $json.cost.total_cost_usd) { $json.cost.total_cost_usd } else { 0 }
 $model = if ($json.model.display_name) { $json.model.display_name } else { "Claude" }
 
-# â”€â”€ Rate limits (directly from payload) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Rate limits (directly from payload) ───────────────────────────────────
 $pct5h      = if ($null -ne $json.rate_limits.five_hour.used_percentage) { [int]$json.rate_limits.five_hour.used_percentage } else { 0 }
 $pctWeek    = if ($null -ne $json.rate_limits.seven_day.used_percentage) { [int]$json.rate_limits.seven_day.used_percentage } else { 0 }
 $resetsAt   = if ($null -ne $json.rate_limits.five_hour.resets_at)       { [long]$json.rate_limits.five_hour.resets_at }       else { 0 }
@@ -36,7 +36,7 @@ if ($resetsAt -gt 0) {
     try { $resetStr = [DateTimeOffset]::FromUnixTimeSeconds($resetsAt).ToLocalTime().ToString("HH:mm") } catch {}
 }
 
-# â”€â”€ Git info â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Git info ───────────────────────────────────────────────────────────────
 $repo = ""; $branch = ""
 $projectDir = if ($json.workspace.project_dir) { $json.workspace.project_dir } elseif ($json.cwd) { $json.cwd } else { "" }
 if ($projectDir -and (Test-Path "$projectDir\.git")) {
@@ -123,15 +123,46 @@ if ($cfg.save_on_5h_threshold -and $pct5h -ge $cfg.rate_limit_5h_threshold_pct -
 if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null }
 $state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
 
+$pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
+
 if ($trigger) {
-    $saveNotify = "Saving CONTEXT.md (${pct}% used, trigger: $trigger)..."
+    $saveNotify = "Context at ${pct}% - asking Claude to write CONTEXT.md (trigger: $trigger)..."
     $saveScript = Join-Path $hooksDir "save-context.ps1"
+
+    # Snapshot first: this only refreshes the git blocks (and preserves any prose
+    # already in the file), so there is always something on disk immediately.
     Start-Process powershell -ArgumentList @(
         "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", $saveScript,
         "-Trigger", $trigger,
         "-ProjectRoot", $projectRoot
     ) -WindowStyle Hidden
+
+    # The prose sections are the point, and a PowerShell script cannot write them:
+    # it has no access to the conversation. statusLine stdout is terminal-only and
+    # invisible to the model, so leave a marker for stop-hook.ps1 - the one hook
+    # whose stdout Claude Code feeds back - to turn into a decision:block.
+    $thresholdPct = switch ($trigger) {
+        "threshold_95pct_used" { 95 }
+        "threshold_85pct_used" { 85 }
+        default                { 70 }
+    }
+    $pendingObj = [ordered]@{
+        pct       = $pct
+        threshold = $thresholdPct
+        trigger   = $trigger
+        createdAt = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+    $pendingObj | ConvertTo-Json | Out-File $pendingCtxFile -Encoding UTF8 -Force
+}
+elseif (Test-Path $pendingCtxFile) {
+    # Normally consumed by the very next Stop hook. If it is still around an hour
+    # later the turn never ended; drop it so a stale alert cannot fire out of context.
+    try {
+        $pending = Get-Content $pendingCtxFile -Raw | ConvertFrom-Json
+        $age = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$pending.createdAt
+        if ($age -gt 3600) { Remove-Item $pendingCtxFile -Force -ErrorAction SilentlyContinue }
+    } catch { Remove-Item $pendingCtxFile -Force -ErrorAction SilentlyContinue }
 }
 
 if ($trigger5h) {
@@ -155,7 +186,7 @@ if ($trigger5h) {
     $alertObj | ConvertTo-Json | Out-File (Join-Path $claudeDir "pending-5h-alert.json") -Encoding UTF8 -Force
 }
 
-# â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Helpers ────────────────────────────────────────────────────────────────
 function Format-Tokens($t) {
     if ($t -ge 1000000) { return "$([math]::Round($t/1000000,1))M" }
     if ($t -ge 1000)    { return "$([int]($t/1000))k" }
@@ -168,7 +199,7 @@ function Format-Budget($t) {
     return "$t"
 }
 
-# â”€â”€ Progress bar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Progress bar ───────────────────────────────────────────────────────────
 $barWidth = 20
 $filled   = [math]::Round($pct * $barWidth / 100)
 $bar = ""

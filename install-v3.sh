@@ -23,7 +23,7 @@ echo ""
 # -----------------------------------------------------------------------
 # STEP 1: Clean up previous install
 # -----------------------------------------------------------------------
-echo "[1/6] Cleaning up previous install..."
+echo "[1/7] Cleaning up previous install..."
 cleaned=false
 
 # v1 used a separate .claude-code/ directory
@@ -52,7 +52,7 @@ echo "[OK] Cleanup done"
 # -----------------------------------------------------------------------
 # STEP 2: Create directories
 # -----------------------------------------------------------------------
-echo "[2/6] Creating .claude/hooks/ and .claude/commands/..."
+echo "[2/7] Creating .claude/hooks/ and .claude/commands/..."
 mkdir -p "$HOOKS_DIR" "$CMDS_DIR"
 echo "[OK] Directories ready"
 
@@ -111,7 +111,7 @@ fi
 # -----------------------------------------------------------------------
 # STEP 3: Hook scripts
 # -----------------------------------------------------------------------
-echo "[3/6] Writing hook scripts..."
+echo "[3/7] Writing hook scripts..."
 
 # ---- statusline-monitor.sh ----
 cat > "$HOOKS_DIR/statusline-monitor.sh" << 'HOOK_EOF'
@@ -311,7 +311,43 @@ with open('$STATE_FILE','w') as f: json.dump(s, f)
 " 2>/dev/null || true
 fi
 
-[ -n "$TRIGGER" ] && "$HOOKS_DIR_LOCAL/save-context.sh" "$TRIGGER" "$PROJECT_DIR" &
+if [ -n "$TRIGGER" ]; then
+    # Snapshot first: save-context.sh only refreshes the git blocks and preserves
+    # whatever prose is already in the file, so something is always on disk.
+    "$HOOKS_DIR_LOCAL/save-context.sh" "$TRIGGER" "$PROJECT_DIR" &
+
+    # The prose sections are the point, and a shell script cannot write them: it
+    # has no access to the conversation. statusline stdout is terminal-only and
+    # invisible to the model, so leave a marker for stop-hook.sh - the one hook
+    # whose stdout Claude Code feeds back - to turn into a decision:block.
+    case "$TRIGGER" in
+        threshold_95pct_used) THRESHOLD_PCT=95 ;;
+        threshold_85pct_used) THRESHOLD_PCT=85 ;;
+        *)                    THRESHOLD_PCT=70 ;;
+    esac
+    if command -v python3 &>/dev/null; then
+        python3 -c "
+import json, time
+p = {'pct': $PCT, 'threshold': $THRESHOLD_PCT, 'trigger': '$TRIGGER', 'createdAt': int(time.time())}
+with open('$CLAUDE_DIR/pending-context-save.json', 'w') as f: json.dump(p, f)
+" 2>/dev/null || true
+    fi
+elif [ -f "$CLAUDE_DIR/pending-context-save.json" ]; then
+    # Normally consumed by the very next Stop hook. If it is still around an hour
+    # later the turn never ended; drop it so a stale alert cannot fire out of context.
+    if command -v python3 &>/dev/null; then
+        python3 -c "
+import json, os, time
+p = '$CLAUDE_DIR/pending-context-save.json'
+try:
+    with open(p) as f: d = json.load(f)
+    if time.time() - float(d.get('createdAt', 0)) > 3600: os.remove(p)
+except Exception:
+    try: os.remove(p)
+    except Exception: pass
+" 2>/dev/null || true
+    fi
+fi
 
 if [ "$TRIGGER_5H" = "true" ]; then
     "$HOOKS_DIR_LOCAL/save-context.sh" "threshold_5h_ratelimit" "$PROJECT_DIR" &
@@ -397,12 +433,17 @@ echo "      statusline-monitor.sh"
 # ---- save-context.sh ----
 cat > "$HOOKS_DIR/save-context.sh" << 'HOOK_EOF'
 #!/usr/bin/env bash
-# Shared save-context logic
+# Shared save-context logic - called by pre-compact.sh and by the statusline
+# fallback save. This script CANNOT see the conversation, so it can only ever
+# fill the git blocks. The prose sections are written by Claude itself, driven by
+# stop-hook.sh; this script must therefore preserve any prose it finds instead of
+# flattening it back to placeholders.
 TRIGGER="${1:-manual}"
 PROJECT_ROOT="${2:-${CLAUDE_PROJECT_DIR:-$(pwd)}}"
 
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%SZ")
 PROJECT_NAME=$(basename "$PROJECT_ROOT")
+CONTEXT_FILE="$PROJECT_ROOT/CONTEXT.md"
 
 GIT_LOG=""
 GIT_DIFF=""
@@ -413,7 +454,132 @@ if command -v git &>/dev/null && git -C "$PROJECT_ROOT" rev-parse --git-dir &>/d
     GIT_STATUS=$(git -C "$PROJECT_ROOT" status --short 2>/dev/null || echo "")
 fi
 
-cat > "$PROJECT_ROOT/CONTEXT.md" << CONTEXT_EOF
+PRESERVED=""
+if command -v python3 &>/dev/null; then
+    PRESERVED=$(CTX_FILE="$CONTEXT_FILE" CTX_TRIGGER="$TRIGGER" CTX_TIMESTAMP="$TIMESTAMP" \
+        CTX_NAME="$PROJECT_NAME" CTX_GITLOG="$GIT_LOG" CTX_GITDIFF="$GIT_DIFF" \
+        CTX_GITSTATUS="$GIT_STATUS" python3 - <<'PY'
+import os, re
+
+path      = os.environ['CTX_FILE']
+trigger   = os.environ['CTX_TRIGGER']
+timestamp = os.environ['CTX_TIMESTAMP']
+name      = os.environ['CTX_NAME']
+
+prose_order = ["Current Status", "In Progress", "Technical Decisions",
+               "Relevant Files", "Next Steps", "Known Issues"]
+placeholders = {
+    "Current Status": "[What is working and completed this session]",
+    "In Progress": "[What was being developed - be specific: which file, which feature, where you stopped]",
+    "Technical Decisions": "[Architecture choices and WHY - not just conclusions]",
+    "Relevant Files": "[Key files touched this session, one line of description each]",
+    "Next Steps": "1. [Most urgent - be concrete]\n2. [Second priority]\n3. [Third priority]",
+    "Known Issues": "[Bugs, technical debt, limitations]",
+}
+
+# A section counts as empty when every line is blank or a [bracketed] placeholder.
+# Markdown links and task items are safe: "[text](url)" and "- [ ] item" do not end in "]".
+def is_empty(body):
+    if not body:
+        return True
+    for line in body.splitlines():
+        t = line.strip()
+        if not t:
+            continue
+        if re.match(r'^\[.*\]$', t):
+            continue
+        if re.match(r'^\d+\.\s*\[.*\]$', t):
+            continue
+        if re.match(r'^[-*]\s*\[.*\]$', t):
+            continue
+        return False
+    return True
+
+# Split into "## Heading" -> body. Fenced blocks are skipped so a commit subject
+# starting with "##" inside the git blocks cannot open a section.
+sections = {}
+try:
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    text = re.sub(r'\r?\n---\r?\nLast updated:.*\Z', '', text, flags=re.S)
+    cur, buf, fence = None, [], False
+    for line in text.splitlines():
+        if re.match(r'^\s*```', line):
+            fence = not fence
+        if not fence:
+            m = re.match(r'^##\s+(.+?)\s*$', line)
+            if m:
+                if cur:
+                    sections[cur] = "\n".join(buf)
+                cur, buf = m.group(1), []
+                continue
+        if cur is not None:
+            buf.append(line)
+    if cur:
+        sections[cur] = "\n".join(buf)
+except Exception:
+    sections = {}
+
+preserved = 0
+blocks = []
+for nm in prose_order:
+    body = sections.get(nm)
+    if not is_empty(body):
+        blocks.append("## %s\n\n%s" % (nm, body.strip("\r\n")))
+        preserved += 1
+    else:
+        blocks.append("## %s\n\n%s" % (nm, placeholders[nm]))
+
+out = """---
+trigger: {trigger}
+saved_at: {ts}
+---
+
+# Context -- {name}
+
+> Saved at: {ts}
+> Trigger: {trigger}
+
+## Git Log (last 15)
+```
+{gitlog}
+```
+
+## Pending Changes
+```
+{gitdiff}
+```
+
+## Git Status
+```
+{gitstatus}
+```
+
+{prose}
+
+---
+Last updated: {ts}
+Generated by Claude Code Token Monitor ({trigger})
+""".format(trigger=trigger, ts=timestamp, name=name,
+           gitlog=os.environ.get('CTX_GITLOG', ''),
+           gitdiff=os.environ.get('CTX_GITDIFF', ''),
+           gitstatus=os.environ.get('CTX_GITSTATUS', ''),
+           prose="\n\n".join(blocks))
+
+with open(path, 'w', encoding='utf-8') as f:
+    f.write(out)
+print(preserved)
+PY
+) || PRESERVED=""
+fi
+
+# Anything that is not a plain number means the python3 path never ran: absent, or
+# present but a stub (the Windows Store shim does this). Fall back to the
+# placeholder-only template - git blocks stay fresh, but prose Claude wrote is lost.
+case "$PRESERVED" in
+''|*[!0-9]*)
+    PRESERVED=0
+    cat > "$CONTEXT_FILE" << CONTEXT_EOF
 ---
 trigger: $TRIGGER
 saved_at: $TIMESTAMP
@@ -448,6 +614,9 @@ $GIT_STATUS
 ## Technical Decisions
 [Architecture choices and WHY - not just conclusions]
 
+## Relevant Files
+[Key files touched this session, one line of description each]
+
 ## Next Steps
 1. [Most urgent - be concrete]
 2. [Second priority]
@@ -460,11 +629,13 @@ $GIT_STATUS
 Last updated: $TIMESTAMP
 Generated by Claude Code Token Monitor ($TRIGGER)
 CONTEXT_EOF
+    ;;
+esac
 
 LOG_DIR="$PROJECT_ROOT/.claude"
 mkdir -p "$LOG_DIR"
-echo "[$TIMESTAMP] CONTEXT.md saved | trigger: $TRIGGER" >> "$LOG_DIR/context-saves.log"
-echo "CONTEXT.md saved at $TIMESTAMP (trigger: $TRIGGER)"
+echo "[$TIMESTAMP] CONTEXT.md saved | trigger: $TRIGGER | prose sections preserved: $PRESERVED" >> "$LOG_DIR/context-saves.log"
+echo "CONTEXT.md saved at $TIMESTAMP (trigger: $TRIGGER, $PRESERVED prose sections preserved)"
 HOOK_EOF
 chmod +x "$HOOKS_DIR/save-context.sh"
 echo "      save-context.sh"
@@ -490,34 +661,65 @@ echo "      pre-compact.sh"
 # Note: Stop hook JSON does NOT include context_window/rate_limits data, so
 # threshold checking still happens in statusline-monitor.sh. But statusline
 # output is terminal-only and invisible to the model, while this hook's
-# stdout IS fed back to Claude. So when statusline-monitor.sh crosses the 5h
-# rate-limit threshold, it drops pending-5h-alert.json; this hook picks it up
-# and blocks the stop with a reason, forcing Claude to relay the warning and
-# ask about scheduling a restart before yielding back to the user.
+# stdout IS fed back to Claude. So statusline-monitor.sh drops marker files
+# (pending-context-save.json / pending-5h-alert.json) and this hook turns them
+# into a decision:block - which is the only way to get Claude, who is the only
+# party that can actually see the session, to write CONTEXT.md's prose sections.
 cat > "$HOOKS_DIR/stop-hook.sh" << 'HOOK_EOF'
 #!/usr/bin/env bash
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE_DIR="$(dirname "$SELF_DIR")"
+CTX_FILE="$CLAUDE_DIR/pending-context-save.json"
 ALERT_FILE="$CLAUDE_DIR/pending-5h-alert.json"
 
-if [ -f "$ALERT_FILE" ] && command -v python3 &>/dev/null; then
-    python3 - "$ALERT_FILE" <<'PY'
+if { [ -f "$CTX_FILE" ] || [ -f "$ALERT_FILE" ]; } && command -v python3 &>/dev/null; then
+    python3 - "$CTX_FILE" "$ALERT_FILE" <<'PY'
 import json, sys, os
-alert_file = sys.argv[1]
+
+ctx_file, alert_file = sys.argv[1], sys.argv[2]
+reasons = []
+
+# Reason strings stay unaccented on purpose: they cross a JSON/stdout boundary
+# that has bitten this project before.
+sections = ("Current Status, In Progress, Technical Decisions, Relevant Files, "
+            "Next Steps e Known Issues")
+
+try:
+    with open(ctx_file) as f:
+        c = json.load(f)
+    os.remove(ctx_file)
+    reasons.append(
+        f"A janela de contexto atingiu {c.get('pct')}% "
+        f"(threshold {c.get('threshold')}%). Antes de encerrar o turno, reescreva o "
+        "arquivo CONTEXT.md na raiz do projeto com o estado REAL desta sessao. Rode "
+        "git log --oneline -15, git diff HEAD --stat e git status --short para os "
+        f"blocos de git, e preencha as secoes {sections} com o que foi feito, o que "
+        "ficou pela metade, quais decisoes foram tomadas e por que, e o que vem a "
+        "seguir. Seja concreto e cite arquivos por caminho. Nao deixe nenhum "
+        "placeholder entre colchetes no arquivo. Ao terminar, confirme ao usuario "
+        "em uma linha."
+    )
+except Exception:
+    pass
+
 try:
     with open(alert_file) as f:
         a = json.load(f)
     os.remove(alert_file)
-    reason = (
+    reasons.append(
         f"Uso de tokens do intervalo de 5 horas atingiu {a.get('pct5h')}% "
-        f"(limite configurado: {a.get('threshold')}%). O CONTEXT.md ja foi salvo "
-        "automaticamente (trigger: threshold_5h_ratelimit). Informe o usuario que "
-        "o uso esta proximo do limite da janela de 5h e pergunte se deseja agendar "
-        f"um reinicio automatico, sugerindo o horario do proximo reset: {a.get('resetStr')}."
+        f"(limite configurado: {a.get('threshold')}%). Antes de encerrar o turno, "
+        "garanta que o CONTEXT.md na raiz esteja atualizado com o estado real desta "
+        f"sessao, preenchendo as secoes {sections} sem placeholders. Depois informe "
+        "o usuario que o uso esta proximo do limite da janela de 5h e pergunte se "
+        "deseja agendar um reinicio automatico, sugerindo o horario do proximo "
+        f"reset: {a.get('resetStr')}."
     )
-    print(json.dumps({"decision": "block", "reason": reason}))
 except Exception:
     pass
+
+if reasons:
+    print(json.dumps({"decision": "block", "reason": " ".join(reasons)}))
 PY
 fi
 
@@ -613,54 +815,79 @@ echo "[OK] All hook scripts created"
 # -----------------------------------------------------------------------
 # STEP 4: save-context slash command (local)
 # -----------------------------------------------------------------------
-echo "[4/6] Installing /save-context slash command..."
+echo "[4/7] Installing /save-context slash command..."
 
 cat > "$CMDS_DIR/save-context.md" << 'CMD_EOF'
 ---
 description: Salva o estado atual do desenvolvimento em CONTEXT.md
 ---
 
-Analise o estado atual do projeto e gere/atualize o arquivo `CONTEXT.md` na raiz.
+Analise o estado atual do projeto e reescreva o arquivo `CONTEXT.md` na raiz.
 
 ## Passos obrigatórios
 
 1. Execute `git log --oneline -15` para ver os commits recentes
 2. Execute `git diff HEAD --stat` para ver arquivos com mudanças pendentes
-3. Execute `git status` para ver arquivos novos ou não rastreados
+3. Execute `git status --short` para ver arquivos novos ou não rastreados
 4. Leia os arquivos principais que foram modificados recentemente
 5. Gere o CONTEXT.md com a estrutura abaixo
 
 ## Estrutura do CONTEXT.md
 
-# Context — [nome do projeto]
-> Salvo em: [data e hora atual]
-> Trigger: [manual | threshold_70pct | threshold_85pct | threshold_95pct | threshold_5h_ratelimit | pre_compact]
+Os títulos de seção são em inglês de propósito: `save-context.sh` usa exatamente
+os mesmos nomes para preservar seu texto quando atualiza os blocos de git. O
+conteúdo dentro delas deve seguir o idioma do projeto.
 
-## Status atual
+```
+---
+trigger: manual
+saved_at: [timestamp ISO]
+---
+
+# Context -- [nome do projeto]
+
+> Saved at: [timestamp ISO]
+> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | pre_compact]
+
+## Git Log (last 15)
+[saída de git log --oneline -15, dentro de bloco de código]
+
+## Pending Changes
+[saída de git diff HEAD --stat, dentro de bloco de código]
+
+## Git Status
+[saída de git status --short, dentro de bloco de código]
+
+## Current Status
 [O que está funcionando e foi concluído]
 
-## Em andamento
-[O que estava sendo desenvolvido nesta sessão — seja específico]
+## In Progress
+[O que estava sendo desenvolvido nesta sessão — seja específico: qual arquivo, qual feature, onde parou]
 
-## Decisões técnicas
+## Technical Decisions
 [Escolhas de arquitetura, libs escolhidas e POR QUÊ, abordagens descartadas]
 
-## Arquivos relevantes
-[Lista dos arquivos mais importantes com uma linha de descrição cada]
+## Relevant Files
+[Arquivos mais importantes desta sessão, uma linha de descrição cada]
 
-## Próximos passos
+## Next Steps
 [Lista ordenada do que falta fazer, do mais urgente ao menos urgente]
 
-## Problemas conhecidos
+## Known Issues
 [Bugs identificados, débitos técnicos, limitações]
+
+---
+Last updated: [timestamp ISO]
+```
 
 ## Instruções importantes
 
 - Seja específico e direto — este arquivo será lido no início de uma nova sessão
-- Na seção "Decisões técnicas", documente o raciocínio, não apenas a conclusão
-- Na seção "Próximos passos", escreva ações concretas (ex: "Implementar validação do campo email em src/forms/UserForm.tsx"), não vagas ("melhorar formulário")
+- Não deixe nenhuma seção com placeholder entre colchetes: se não houver nada a dizer, escreva explicitamente (ex: "Nada em andamento")
+- Na seção "Technical Decisions", documente o raciocínio, não apenas a conclusão
+- Na seção "Next Steps", escreva ações concretas (ex: "Implementar validação do campo email em src/forms/UserForm.tsx"), não vagas ("melhorar formulário")
 - Se o CONTEXT.md já existir, substitua o conteúdo completamente com as informações atualizadas
-- Confirme ao final: "✅ CONTEXT.md atualizado em [timestamp]"
+- Confirme ao final: "CONTEXT.md atualizado em [timestamp]"
 CMD_EOF
 
 echo "[OK] .claude/commands/save-context.md created"
@@ -668,7 +895,7 @@ echo "[OK] .claude/commands/save-context.md created"
 # -----------------------------------------------------------------------
 # STEP 5: Write .claude/settings.json
 # -----------------------------------------------------------------------
-echo "[5/6] Writing .claude/settings.json..."
+echo "[5/7] Writing .claude/settings.json..."
 
 NEW_STATUSLINE='"statusLine":{"type":"command","command":"bash '"$HOOKS_DIR"'/statusline-monitor.sh"}'
 NEW_PRECOMPACT='"PreCompact":[{"hooks":[{"type":"command","command":"bash '"$HOOKS_DIR"'/pre-compact.sh"}]}]'
@@ -740,9 +967,9 @@ fi
 # -----------------------------------------------------------------------
 # STEP 6: .gitignore
 # -----------------------------------------------------------------------
-echo "[6/6] Updating .gitignore..."
+echo "[6/7] Updating .gitignore..."
 GITIGNORE="$ROOT/.gitignore"
-ENTRIES=(".claude/context-saves.log" ".claude/threshold-state.json" ".claude/usage-log.json" ".claude/pending-5h-alert.json")
+ENTRIES=(".claude/context-saves.log" ".claude/threshold-state.json" ".claude/usage-log.json" ".claude/pending-5h-alert.json" ".claude/pending-context-save.json")
 if [ -f "$GITIGNORE" ]; then
     ADDED=0
     for entry in "${ENTRIES[@]}"; do
@@ -761,6 +988,52 @@ else
 fi
 
 # -----------------------------------------------------------------------
+# STEP 7: CLAUDE.md pointer to CONTEXT.md
+# -----------------------------------------------------------------------
+# CONTEXT.md is not a convention Claude Code knows about - nothing reads it
+# automatically. Without a line in CLAUDE.md telling Claude to open it, the file
+# can be perfectly written and still never looked at. Always ask first: CLAUDE.md
+# is the user's file and appending to it uninvited is not ours to decide.
+echo "[7/7] Checking CLAUDE.md pointer to CONTEXT.md..."
+
+CLAUDE_MD="$ROOT/CLAUDE.md"
+
+if [ -f "$CLAUDE_MD" ] && grep -qF "CONTEXT.md" "$CLAUDE_MD"; then
+    echo "[--] CLAUDE.md already points to CONTEXT.md"
+elif [ "${NO_CLAUDE_MD_PROMPT:-}" = "1" ] || [ ! -t 0 ]; then
+    # No TTY (piped installer, CI): make no change to the user's file
+    echo "[--] Skipped (non-interactive)"
+else
+    if [ -f "$CLAUDE_MD" ]; then
+        WHERE="append a pointer to your CLAUDE.md"
+    else
+        WHERE="create a CLAUDE.md with a pointer"
+    fi
+    echo ""
+    echo "      Nothing reads CONTEXT.md automatically - Claude Code only opens it"
+    echo "      if CLAUDE.md tells it to."
+    printf "      May I %s? [y/N] " "$WHERE"
+    read -r ANSWER
+    case "$ANSWER" in
+        y|Y|yes|YES|s|S|sim|SIM)
+            cat >> "$CLAUDE_MD" << 'CLAUDEMD_EOF'
+
+## Contexto de sessao
+
+- `CONTEXT.md` (raiz) - estado atual do desenvolvimento, atualizado automaticamente
+  pelo Claude Code Token Monitor. Leia no inicio de uma nova sessao antes de agir.
+CLAUDEMD_EOF
+            echo "[OK] CLAUDE.md updated"
+            ;;
+        *)
+            echo "[--] Left CLAUDE.md untouched"
+            echo "      Add this line yourself so CONTEXT.md actually gets read:"
+            echo "      - CONTEXT.md (raiz) - leia no inicio de uma nova sessao"
+            ;;
+    esac
+fi
+
+# -----------------------------------------------------------------------
 # DONE
 # -----------------------------------------------------------------------
 echo ""
@@ -771,7 +1044,7 @@ echo ""
 echo "Created:"
 echo "  .claude/settings.json"
 echo "  .claude/hooks/statusline-monitor.sh   <- status bar"
-echo "  .claude/hooks/stop-hook.sh             <- relays the 5h rate-limit alert to Claude"
+echo "  .claude/hooks/stop-hook.sh             <- makes Claude write CONTEXT.md / relays the 5h alert"
 echo "  .claude/hooks/pre-compact.sh           <- saves before compaction"
 echo "  .claude/hooks/save-context.sh          <- shared save logic"
 echo "  .claude/hooks/post-worktree-sync.sh    <- copies monitor into new EnterWorktree worktrees"
@@ -780,7 +1053,8 @@ echo ""
 echo "Status bar format:"
 echo "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 echo ""
-echo "Thresholds: CONTEXT.md auto-saved when 70%, 85%, 95% of context is used"
+echo "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
+echo "            to rewrite CONTEXT.md with the real session state, not placeholders."
 echo "5h rate-limit alert: default 96% (configurable via rate_limit_5h_threshold_pct in monitor-config.json)"
 echo "Manual save: /save-context"
 echo ""

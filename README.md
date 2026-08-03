@@ -11,15 +11,17 @@ Sistema de monitoramento de tokens para Claude Code CLI com save-context automá
 - Barra de progresso colorida: verde → amarelo → vermelho
 - Uso de rate limit nas últimas 5h e na semana, horário de reset, custo e modelo
 
-**Save-context automático**
+**Save-context automático — com conteúdo real, não placeholders**
 - Dispara em 70%, 85% e 95% de uso da janela de contexto
 - Se o uso pular de 60% para 87%, dispara apenas em 85% (evita duplicatas)
+- Ao disparar, **o próprio Claude reescreve o `CONTEXT.md`** com o estado real da sessão: o que foi feito, o que ficou pela metade, as decisões e o porquê. Um script não consegue fazer isso — ele não vê a conversa
+- Nada sobrescreve um `CONTEXT.md` bom com um vazio: as seções já preenchidas são preservadas nos saves seguintes
 - Antes de compactação automática de sessão (pre-compact hook)
 - Manualmente via `/save-context`
 - Notificação visível no status bar quando o save é acionado e quando conclui
 
 **Alerta de rate limit de 5h**
-- Ao atingir um limite configurável (default **96%**) do rate limit de 5h, salva o `CONTEXT.md` automaticamente e força Claude a avisar você e perguntar se quer agendar um reinício automático, sugerindo o horário do próximo reset
+- Ao atingir um limite configurável (default **96%**) do rate limit de 5h, atualiza o `CONTEXT.md` e força Claude a avisar você e perguntar se quer agendar um reinício automático, sugerindo o horário do próximo reset
 - Configurável via `monitor-config.json` (liga/desliga e ajusta o percentual)
 - Não repete dentro da mesma janela de 5h — só rearma quando uma nova janela realmente começa
 
@@ -55,6 +57,10 @@ O installer:
 3. Escreve os scripts de hook
 4. Instala o slash command `/save-context`
 5. Escreve `.claude/settings.json`
+6. Atualiza o `.gitignore` com os arquivos de runtime
+7. **Pergunta** se pode adicionar ao `CLAUDE.md` do projeto uma linha apontando para o `CONTEXT.md`
+
+O passo 7 pergunta porque o `CLAUDE.md` é seu. Mas vale aceitar: `CONTEXT.md` não é uma convenção que o Claude Code conheça — sem essa linha, o arquivo é gerado e nunca lido. Se você recusar, o instalador mostra a linha para você adicionar manualmente depois. Em execução não-interativa (sem TTY, ou com `-NoClaudeMdPrompt` no Windows / `NO_CLAUDE_MD_PROMPT=1` no Unix) o passo é pulado sem alterar nada.
 
 Reiniciar o Claude Code após instalar.
 
@@ -72,14 +78,15 @@ seu-projeto/
 │   ├── context-saves.log           ← Log de saves (runtime, gitignore)
 │   ├── save-done.txt               ← Marcador temporário de conclusão de save (runtime)
 │   ├── pending-5h-alert.json       ← Marcador do alerta de 5h pendente (runtime, gitignore)
+│   ├── pending-context-save.json   ← Marcador do save de contexto pendente (runtime, gitignore)
 │   ├── commands/
 │   │   └── save-context.md         ← Slash command /save-context
 │   └── hooks/
 │       ├── statusline-monitor.ps1  ← Status bar + threshold check 70/85/95 + 5h (Windows)
 │       ├── statusline-monitor.sh   ← Status bar + threshold check 70/85/95 + 5h (Unix)
-│       ├── save-context.ps1/.sh    ← Lógica de geração do CONTEXT.md
+│       ├── save-context.ps1/.sh    ← Snapshot de git + preserve das seções de prosa
 │       ├── pre-compact.ps1/.sh     ← Hook pré-compactação
-│       └── stop-hook.ps1/.sh       ← Relaia o alerta de 5h para o modelo (decision:block)
+│       └── stop-hook.ps1/.sh       ← Faz Claude escrever o CONTEXT.md / relaia o alerta de 5h
 ```
 
 ---
@@ -127,14 +134,44 @@ Basta editar o arquivo e salvar — a mudança entra em vigor na próxima mensag
 Quando um save é acionado, uma linha extra aparece acima da barra:
 
 ```
-Saving CONTEXT.md (85% used, trigger: threshold_85pct_used)...
+Context at 86% - asking Claude to write CONTEXT.md (trigger: threshold_85pct_used)...
 ```
 
-Na mensagem seguinte, após a conclusão:
+Na mensagem seguinte, após a conclusão do snapshot:
 
 ```
 CONTEXT.md saved at 14:22:07
 ```
+
+---
+
+## Quem escreve o CONTEXT.md
+
+Esta é a parte que mais gera confusão, então vale explicitar.
+
+Um hook é um script (PowerShell ou bash). Ele consegue rodar `git log`, `git diff` e `git status` — e é só isso que ele sabe sobre o seu projeto. Ele **não tem acesso à conversa**, então nunca vai conseguir escrever "implementei o parser de seções, faltou cobrir o caso de fence aninhado". Até a v3.5 o monitor tentava mesmo assim, e o resultado eram seções assim:
+
+```markdown
+## In Progress
+[What was being developed - be specific: which file, which feature, where you stopped]
+```
+
+A v3.6 separa as responsabilidades:
+
+| Quem | Escreve o quê | Quando |
+|---|---|---|
+| `save-context.ps1`/`.sh` | Blocos de git + timestamps | Imediatamente, em background |
+| **Claude** | Seções de prosa (o que importa) | No fim do turno, via `Stop` hook |
+
+Ao cruzar um threshold, o statusline deixa um marcador (`.claude/pending-context-save.json`). No fim do turno, o `Stop` hook lê esse marcador e responde ao Claude Code com `decision:block` — o que impede Claude de encerrar antes de reescrever o `CONTEXT.md` de verdade. É o mesmo mecanismo do alerta de 5h.
+
+**O que isso garante e o que não garante:**
+
+- ✅ As seções de prosa param de sair vazias
+- ✅ Um `CONTEXT.md` bom nunca é sobrescrito por um vazio (modo preserve)
+- ⚠️ Sem turno, sem save: se você cruzar o threshold e fechar o terminal, o save acontece na próxima vez que você mandar uma mensagem
+- ⚠️ Na compactação automática ainda sai só o esqueleto — quando ela começa, não há turno disponível. O threshold de 95% dispara antes, então na prática já existe um arquivo bom
+- ⚠️ `decision:block` injeta uma instrução, não executa código. Na prática funciona; o snapshot de git em background é a rede de segurança
 
 ---
 
@@ -162,9 +199,9 @@ Diferente dos thresholds de contexto, o rate limit de 5h não é apenas exibido 
 
 **Como funciona:**
 
-1. `statusline-monitor.ps1`/`.sh` (o único ponto com acesso aos dados de `rate_limits` do payload) detecta `5h% >= rate_limit_5h_threshold_pct`, salva o `CONTEXT.md` (trigger `threshold_5h_ratelimit`) e escreve `.claude/pending-5h-alert.json`
+1. `statusline-monitor.ps1`/`.sh` (o único ponto com acesso aos dados de `rate_limits` do payload) detecta `5h% >= rate_limit_5h_threshold_pct`, roda o snapshot de git (trigger `threshold_5h_ratelimit`) e escreve `.claude/pending-5h-alert.json`
 2. No fim do turno atual, o hook `Stop` (`stop-hook.ps1`/`.sh`) lê esse marcador e responde ao Claude Code com `{"decision": "block", "reason": "..."}` — isso é o que força Claude a continuar em vez de encerrar normalmente
-3. Claude relaia o aviso para você e pergunta se quer agendar um reinício automático, sugerindo o horário do próximo reset
+3. Claude atualiza o `CONTEXT.md` com o estado real, relaia o aviso para você e pergunta se quer agendar um reinício automático, sugerindo o horário do próximo reset
 4. O marcador é apagado no consumo — o alerta não se repete dentro da mesma janela de 5h. Uma nova janela (detectada pela mudança do horário de reset) rearma o alerta
 
 **Por que via `Stop` hook e não pela barra de status?** A barra de status (`statusLine`) só é renderizada no terminal — o texto nunca chega ao modelo. O hook `Stop` é o oposto: seu stdout é lido de volta pelo Claude Code e injetado na conversa. Por isso a detecção acontece num hook e o aviso é entregue pelo outro.
@@ -204,6 +241,9 @@ saved_at: 2026-06-25T14:22:10Z
 ## Technical Decisions
 [Escolhas de arquitetura e POR QUÊ]
 
+## Relevant Files
+[Arquivos mais importantes desta sessão, um por linha]
+
 ## Next Steps
 1. [Ação concreta e específica]
 2. ...
@@ -211,6 +251,10 @@ saved_at: 2026-06-25T14:22:10Z
 ## Known Issues
 [Bugs, débitos técnicos, limitações]
 ```
+
+Os colchetes acima são só o esqueleto. Ao cruzar um threshold, é Claude quem preenche essas seções com o conteúdo real da sessão — ver [Quem escreve o CONTEXT.md](#quem-escreve-o-contextmd).
+
+Os títulos de seção são em inglês de propósito: o modo preserve casa por nome exato para saber o que manter. Se você renomear uma seção, o texto dela é perdido no save seguinte.
 
 Triggers possíveis: `threshold_70pct_used`, `threshold_85pct_used`, `threshold_95pct_used`, `threshold_5h_ratelimit`, `pre_compact`, `manual`.
 
@@ -242,6 +286,16 @@ Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: cr
 - Verifique `.claude/context-saves.log` para confirmar se o save foi executado
 - No Windows, confirme que a ExecutionPolicy permite executar scripts PowerShell
 
+**CONTEXT.md sai com as seções de prosa vazias (`[entre colchetes]`)**
+- Esse era o comportamento até a v3.5. Se ainda acontece na v3.6, o `Stop` hook não está rodando: confirme que `.claude/settings.json` tem a entrada `hooks.Stop` apontando para `stop-hook.ps1`/`.sh`
+- Confirme que `.claude/pending-context-save.json` está sendo criado ao cruzar o threshold. Se não é criado, o problema está no statusline; se é criado e nunca some, o problema está no `Stop` hook
+- Lembre que o save só acontece no fim de um turno: se você cruzou o threshold e não mandou mais nenhuma mensagem, ele fica pendente
+- No `.sh`, o modo preserve depende de `python3`. Sem ele, o fallback reescreve o arquivo com placeholders
+
+**CONTEXT.md está bom mas Claude parece nunca lê-lo**
+- `CONTEXT.md` não é convenção do Claude Code — nada o abre automaticamente. É preciso uma linha no `CLAUDE.md` do projeto mandando ler
+- O instalador oferece adicionar essa linha (passo 7) e pergunta antes. Se você recusou, adicione manualmente
+
 **Porcentagem diferente do indicador interno do Claude Code**
 - A partir da v3.2, o monitor usa `Max(calcPct, used_percentage)` para nunca subestimar
 - Se ainda houver discrepância, execute o dump-statusline para ver os campos do payload
@@ -270,5 +324,5 @@ O installer remove o `threshold-state.json` existente, então os thresholds disp
 
 ---
 
-**Versão**: 3.5
+**Versão**: 3.6
 **Plataformas**: Windows (PowerShell), Linux/macOS (bash)

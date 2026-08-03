@@ -5,6 +5,11 @@
 # - Installs /save-context slash command locally
 # - Pre-compact hook saves before compaction
 
+param(
+    # Skip the CLAUDE.md pointer prompt (unattended installs and the test suite)
+    [switch]$NoClaudeMdPrompt
+)
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $root      = (Get-Location).Path
@@ -22,7 +27,7 @@ Write-Host ""
 # -----------------------------------------------------------------------
 # STEP 1: Clean up previous install
 # -----------------------------------------------------------------------
-Write-Host "[1/6] Cleaning up previous install..." -ForegroundColor Yellow
+Write-Host "[1/7] Cleaning up previous install..." -ForegroundColor Yellow
 
 $cleaned = $false
 
@@ -55,7 +60,7 @@ Write-Host "[OK] Cleanup done" -ForegroundColor Green
 # -----------------------------------------------------------------------
 # STEP 2: Create directories
 # -----------------------------------------------------------------------
-Write-Host "[2/6] Creating .claude/hooks/ and .claude/commands/..." -ForegroundColor Yellow
+Write-Host "[2/7] Creating .claude/hooks/ and .claude/commands/..." -ForegroundColor Yellow
 New-Item -ItemType Directory -Path $hooksDir -Force | Out-Null
 New-Item -ItemType Directory -Path $cmdsDir  -Force | Out-Null
 Write-Host "[OK] Directories ready" -ForegroundColor Green
@@ -107,7 +112,7 @@ if (-not (Test-Path $cfgFile)) {
 # -----------------------------------------------------------------------
 # STEP 3: Hook scripts
 # -----------------------------------------------------------------------
-Write-Host "[3/6] Writing hook scripts..." -ForegroundColor Yellow
+Write-Host "[3/7] Writing hook scripts..." -ForegroundColor Yellow
 
 # ---- statusline-monitor.ps1 ----
 # Reads JSON from stdin, prints one status line.
@@ -238,15 +243,46 @@ if ($cfg.save_on_5h_threshold -and $pct5h -ge $cfg.rate_limit_5h_threshold_pct -
 if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null }
 $state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
 
+$pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
+
 if ($trigger) {
-    $saveNotify = "Saving CONTEXT.md (${pct}% used, trigger: $trigger)..."
+    $saveNotify = "Context at ${pct}% - asking Claude to write CONTEXT.md (trigger: $trigger)..."
     $saveScript = Join-Path $hooksDir "save-context.ps1"
+
+    # Snapshot first: this only refreshes the git blocks (and preserves any prose
+    # already in the file), so there is always something on disk immediately.
     Start-Process powershell -ArgumentList @(
         "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", $saveScript,
         "-Trigger", $trigger,
         "-ProjectRoot", $projectRoot
     ) -WindowStyle Hidden
+
+    # The prose sections are the point, and a PowerShell script cannot write them:
+    # it has no access to the conversation. statusLine stdout is terminal-only and
+    # invisible to the model, so leave a marker for stop-hook.ps1 - the one hook
+    # whose stdout Claude Code feeds back - to turn into a decision:block.
+    $thresholdPct = switch ($trigger) {
+        "threshold_95pct_used" { 95 }
+        "threshold_85pct_used" { 85 }
+        default                { 70 }
+    }
+    $pendingObj = [ordered]@{
+        pct       = $pct
+        threshold = $thresholdPct
+        trigger   = $trigger
+        createdAt = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+    $pendingObj | ConvertTo-Json | Out-File $pendingCtxFile -Encoding UTF8 -Force
+}
+elseif (Test-Path $pendingCtxFile) {
+    # Normally consumed by the very next Stop hook. If it is still around an hour
+    # later the turn never ended; drop it so a stale alert cannot fire out of context.
+    try {
+        $pending = Get-Content $pendingCtxFile -Raw | ConvertFrom-Json
+        $age = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$pending.createdAt
+        if ($age -gt 3600) { Remove-Item $pendingCtxFile -Force -ErrorAction SilentlyContinue }
+    } catch { Remove-Item $pendingCtxFile -Force -ErrorAction SilentlyContinue }
 }
 
 if ($trigger5h) {
@@ -331,18 +367,25 @@ Write-Host "      statusline-monitor.ps1" -ForegroundColor Gray
 
 # ---- save-context.ps1 ----
 @'
-# Shared save-context logic - called by pre-compact.ps1 and stop-hook.ps1
+# Shared save-context logic - called by pre-compact.ps1 and by the statusline
+# fallback save. This script CANNOT see the conversation, so it can only ever
+# fill the git blocks. The prose sections are written by Claude itself, driven by
+# stop-hook.ps1; this script must therefore preserve any prose it finds instead of
+# flattening it back to placeholders.
 param(
     [string]$Trigger     = "manual",
     [string]$ProjectRoot = ""
 )
 
 if (-not $ProjectRoot) {
-    $ProjectRoot = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { (Get-Location).Path }
+    if ($PSScriptRoot)               { $ProjectRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent }
+    elseif ($env:CLAUDE_PROJECT_DIR) { $ProjectRoot = $env:CLAUDE_PROJECT_DIR }
+    else                             { $ProjectRoot = (Get-Location).Path }
 }
 
 $timestamp   = Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ"
 $projectName = Split-Path $ProjectRoot -Leaf
+$contextFile = Join-Path $ProjectRoot "CONTEXT.md"
 
 $gitLog = ""; $gitDiff = ""; $gitStatus = ""
 try {
@@ -350,6 +393,86 @@ try {
     $gitDiff   = (git -C $ProjectRoot diff HEAD --stat 2>$null) -join "`n"
     $gitStatus = (git -C $ProjectRoot status --short 2>$null) -join "`n"
 } catch {}
+
+# -- Prose sections: preserved from the existing file, placeholder if absent --
+$proseOrder = @(
+    "Current Status"
+    "In Progress"
+    "Technical Decisions"
+    "Relevant Files"
+    "Next Steps"
+    "Known Issues"
+)
+$placeholders = @{
+    "Current Status"      = "[What is working and completed this session]"
+    "In Progress"         = "[What was being developed - be specific: which file, which feature, where you stopped]"
+    "Technical Decisions" = "[Architecture choices and WHY - not just conclusions]"
+    "Relevant Files"      = "[Key files touched this session, one line of description each]"
+    "Next Steps"          = "1. [Most urgent - be concrete, e.g. ""Implement email validation in src/forms/UserForm.tsx""]`n2. [Second priority]`n3. [Third priority]"
+    "Known Issues"        = "[Bugs, technical debt, limitations]"
+}
+
+# A section counts as empty when every line is blank or a [bracketed] placeholder,
+# including numbered/bulleted placeholder lists. Markdown links and task items are
+# safe: "[text](url)" and "- [ ] item" do not end in "]".
+function Test-SectionEmpty {
+    param([string]$Body)
+    if (-not $Body) { return $true }
+    foreach ($line in ($Body -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -eq '')                     { continue }
+        if ($t -match '^\[.*\]$')          { continue }
+        if ($t -match '^\d+\.\s*\[.*\]$')  { continue }
+        if ($t -match '^[-*]\s*\[.*\]$')   { continue }
+        return $false
+    }
+    return $true
+}
+
+# Splits CONTEXT.md into "## Heading" -> body. Fenced blocks are skipped so a
+# commit subject starting with "##" inside the git blocks cannot open a section.
+function Get-ContextSections {
+    param([string]$Path)
+    $sections = @{}
+    if (-not (Test-Path $Path)) { return $sections }
+    try { $text = Get-Content $Path -Raw -Encoding UTF8 } catch { return $sections }
+    if (-not $text) { return $sections }
+
+    # Drop the generated footer so it does not end up inside the last section
+    $text = [regex]::Replace($text, '(?s)\r?\n---\r?\nLast updated:.*\z', '')
+
+    $current = $null
+    $inFence = $false
+    $buf     = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^\s*```') { $inFence = -not $inFence }
+        if (-not $inFence -and $line -match '^##\s+(.+?)\s*$') {
+            if ($current) { $sections[$current] = ($buf -join "`n") }
+            $current = $matches[1]
+            $buf.Clear()
+            continue
+        }
+        if ($current) { $buf.Add($line) }
+    }
+    if ($current) { $sections[$current] = ($buf -join "`n") }
+    return $sections
+}
+
+$existing  = Get-ContextSections -Path $contextFile
+$preserved = 0
+$prose     = [ordered]@{}
+foreach ($name in $proseOrder) {
+    $body = $null
+    if ($existing.ContainsKey($name)) { $body = $existing[$name] }
+    if (-not (Test-SectionEmpty -Body $body)) {
+        $prose[$name] = $body.Trim("`r", "`n")
+        $preserved++
+    } else {
+        $prose[$name] = $placeholders[$name]
+    }
+}
+
+$proseBlock = ($proseOrder | ForEach-Object { "## $_`n`n$($prose[$_])" }) -join "`n`n"
 
 @"
 ---
@@ -377,36 +500,21 @@ $gitDiff
 $gitStatus
 ``````
 
-## Current Status
-[What is working and completed this session]
-
-## In Progress
-[What was being developed - be specific: which file, which feature, where you stopped]
-
-## Technical Decisions
-[Architecture choices and WHY - not just conclusions]
-
-## Next Steps
-1. [Most urgent - be concrete, e.g. "Implement email validation in src/forms/UserForm.tsx"]
-2. [Second priority]
-3. [Third priority]
-
-## Known Issues
-[Bugs, technical debt, limitations]
+$proseBlock
 
 ---
 Last updated: $timestamp
 Generated by Claude Code Token Monitor ($Trigger)
-"@ | Out-File (Join-Path $ProjectRoot "CONTEXT.md") -Encoding UTF8 -Force
+"@ | Out-File $contextFile -Encoding UTF8 -Force
 
 $logDir = Join-Path $ProjectRoot ".claude"
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
-"[$timestamp] CONTEXT.md saved | trigger: $Trigger" | Add-Content (Join-Path $logDir "context-saves.log")
+"[$timestamp] CONTEXT.md saved | trigger: $Trigger | prose sections preserved: $preserved" | Add-Content (Join-Path $logDir "context-saves.log")
 
 # Write completion marker so statusline-monitor can display a notification
 (Get-Date -Format "HH:mm:ss") | Out-File (Join-Path $logDir "save-done.txt") -Encoding UTF8 -Force
 
-Write-Host "CONTEXT.md saved at $timestamp (trigger: $Trigger)"
+Write-Host "CONTEXT.md saved at $timestamp (trigger: $Trigger, $preserved prose sections preserved)"
 '@ | Out-File (Join-Path $hooksDir "save-context.ps1") -Encoding UTF8
 
 Write-Host "      save-context.ps1" -ForegroundColor Gray
@@ -431,27 +539,46 @@ Write-Host "      pre-compact.ps1" -ForegroundColor Gray
 # Note: Stop hook JSON does NOT include context_window/rate_limits data, so
 # threshold checking still happens in statusline-monitor.ps1. But statusLine
 # output is terminal-only and invisible to the model, while a Stop hook's
-# stdout IS fed back to Claude. So when statusline-monitor.ps1 crosses the 5h
-# rate-limit threshold, it drops pending-5h-alert.json; this hook picks it up
-# and blocks the stop with a reason, forcing Claude to relay the warning and
-# ask about scheduling a restart before yielding back to the user.
+# stdout IS fed back to Claude. So statusline-monitor.ps1 drops marker files
+# (pending-context-save.json / pending-5h-alert.json) and this hook turns them
+# into a decision:block - which is the only way to get Claude, who is the only
+# party that can actually see the session, to write CONTEXT.md's prose sections.
 @'
 [Console]::InputEncoding  = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# statusline-monitor.ps1 has the data (context_window / rate_limits) but its stdout
+# only reaches the terminal. This hook has no data but its stdout IS fed back to the
+# model, so the two talk through marker files dropped in .claude/.
+# Reason strings stay unaccented on purpose: they cross a JSON/stdout boundary that
+# has bitten this project before.
 $claudeDir = Split-Path $PSScriptRoot -Parent
-$alertFile = Join-Path $claudeDir "pending-5h-alert.json"
+$reasons   = @()
 
+$sections = "Current Status, In Progress, Technical Decisions, Relevant Files, Next Steps e Known Issues"
+
+$ctxFile = Join-Path $claudeDir "pending-context-save.json"
+if (Test-Path $ctxFile) {
+    try {
+        $ctx = Get-Content $ctxFile -Raw | ConvertFrom-Json
+        Remove-Item $ctxFile -Force -ErrorAction SilentlyContinue
+
+        $reasons += "A janela de contexto atingiu $($ctx.pct)% (threshold $($ctx.threshold)%). Antes de encerrar o turno, reescreva o arquivo CONTEXT.md na raiz do projeto com o estado REAL desta sessao. Rode git log --oneline -15, git diff HEAD --stat e git status --short para os blocos de git, e preencha as secoes $sections com o que foi feito, o que ficou pela metade, quais decisoes foram tomadas e por que, e o que vem a seguir. Seja concreto e cite arquivos por caminho. Nao deixe nenhum placeholder entre colchetes no arquivo. Ao terminar, confirme ao usuario em uma linha."
+    } catch { Remove-Item $ctxFile -Force -ErrorAction SilentlyContinue }
+}
+
+$alertFile = Join-Path $claudeDir "pending-5h-alert.json"
 if (Test-Path $alertFile) {
     try {
         $alert = Get-Content $alertFile -Raw | ConvertFrom-Json
         Remove-Item $alertFile -Force -ErrorAction SilentlyContinue
 
-        $reason = "Uso de tokens do intervalo de 5 horas atingiu $($alert.pct5h)% (limite configurado: $($alert.threshold)%). O CONTEXT.md ja foi salvo automaticamente (trigger: threshold_5h_ratelimit). Informe o usuario que o uso esta proximo do limite da janela de 5h e pergunte se deseja agendar um reinicio automatico, sugerindo o horario do proximo reset: $($alert.resetStr)."
+        $reasons += "Uso de tokens do intervalo de 5 horas atingiu $($alert.pct5h)% (limite configurado: $($alert.threshold)%). Antes de encerrar o turno, garanta que o CONTEXT.md na raiz esteja atualizado com o estado real desta sessao, preenchendo as secoes $sections sem placeholders. Depois informe o usuario que o uso esta proximo do limite da janela de 5h e pergunte se deseja agendar um reinicio automatico, sugerindo o horario do proximo reset: $($alert.resetStr)."
+    } catch { Remove-Item $alertFile -Force -ErrorAction SilentlyContinue }
+}
 
-        @{ decision = "block"; reason = $reason } | ConvertTo-Json -Compress | Write-Host
-        exit 0
-    } catch {}
+if ($reasons.Count -gt 0) {
+    @{ decision = "block"; reason = ($reasons -join " ") } | ConvertTo-Json -Compress | Write-Host
 }
 
 exit 0
@@ -558,54 +685,79 @@ Write-Host "[OK] All hook scripts created" -ForegroundColor Green
 # -----------------------------------------------------------------------
 # STEP 4: save-context slash command (local)
 # -----------------------------------------------------------------------
-Write-Host "[4/6] Installing /save-context slash command..." -ForegroundColor Yellow
+Write-Host "[4/7] Installing /save-context slash command..." -ForegroundColor Yellow
 
 @'
 ---
 description: Salva o estado atual do desenvolvimento em CONTEXT.md
 ---
 
-Analise o estado atual do projeto e gere/atualize o arquivo `CONTEXT.md` na raiz.
+Analise o estado atual do projeto e reescreva o arquivo `CONTEXT.md` na raiz.
 
 ## Passos obrigatórios
 
 1. Execute `git log --oneline -15` para ver os commits recentes
 2. Execute `git diff HEAD --stat` para ver arquivos com mudanças pendentes
-3. Execute `git status` para ver arquivos novos ou não rastreados
+3. Execute `git status --short` para ver arquivos novos ou não rastreados
 4. Leia os arquivos principais que foram modificados recentemente
 5. Gere o CONTEXT.md com a estrutura abaixo
 
 ## Estrutura do CONTEXT.md
 
-# Context — [nome do projeto]
-> Salvo em: [data e hora atual]
-> Trigger: [manual | threshold_70pct | threshold_85pct | threshold_95pct | threshold_5h_ratelimit | pre_compact]
+Os títulos de seção são em inglês de propósito: `save-context.ps1` usa exatamente
+os mesmos nomes para preservar seu texto quando atualiza os blocos de git. O
+conteúdo dentro delas deve seguir o idioma do projeto.
 
-## Status atual
+```
+---
+trigger: manual
+saved_at: [timestamp ISO]
+---
+
+# Context -- [nome do projeto]
+
+> Saved at: [timestamp ISO]
+> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | pre_compact]
+
+## Git Log (last 15)
+[saída de git log --oneline -15, dentro de bloco de código]
+
+## Pending Changes
+[saída de git diff HEAD --stat, dentro de bloco de código]
+
+## Git Status
+[saída de git status --short, dentro de bloco de código]
+
+## Current Status
 [O que está funcionando e foi concluído]
 
-## Em andamento
-[O que estava sendo desenvolvido nesta sessão — seja específico]
+## In Progress
+[O que estava sendo desenvolvido nesta sessão — seja específico: qual arquivo, qual feature, onde parou]
 
-## Decisões técnicas
+## Technical Decisions
 [Escolhas de arquitetura, libs escolhidas e POR QUÊ, abordagens descartadas]
 
-## Arquivos relevantes
-[Lista dos arquivos mais importantes com uma linha de descrição cada]
+## Relevant Files
+[Arquivos mais importantes desta sessão, uma linha de descrição cada]
 
-## Próximos passos
+## Next Steps
 [Lista ordenada do que falta fazer, do mais urgente ao menos urgente]
 
-## Problemas conhecidos
+## Known Issues
 [Bugs identificados, débitos técnicos, limitações]
+
+---
+Last updated: [timestamp ISO]
+```
 
 ## Instruções importantes
 
 - Seja específico e direto — este arquivo será lido no início de uma nova sessão
-- Na seção "Decisões técnicas", documente o raciocínio, não apenas a conclusão
-- Na seção "Próximos passos", escreva ações concretas (ex: "Implementar validação do campo email em src/forms/UserForm.tsx"), não vagas ("melhorar formulário")
+- Não deixe nenhuma seção com placeholder entre colchetes: se não houver nada a dizer, escreva explicitamente (ex: "Nada em andamento")
+- Na seção "Technical Decisions", documente o raciocínio, não apenas a conclusão
+- Na seção "Next Steps", escreva ações concretas (ex: "Implementar validação do campo email em src/forms/UserForm.tsx"), não vagas ("melhorar formulário")
 - Se o CONTEXT.md já existir, substitua o conteúdo completamente com as informações atualizadas
-- Confirme ao final: "✅ CONTEXT.md atualizado em [timestamp]"
+- Confirme ao final: "CONTEXT.md atualizado em [timestamp]"
 '@ | Out-File (Join-Path $cmdsDir "save-context.md") -Encoding UTF8
 
 Write-Host "[OK] .claude/commands/save-context.md created" -ForegroundColor Green
@@ -613,7 +765,7 @@ Write-Host "[OK] .claude/commands/save-context.md created" -ForegroundColor Gree
 # -----------------------------------------------------------------------
 # STEP 5: Write .claude/settings.json
 # -----------------------------------------------------------------------
-Write-Host "[5/6] Writing .claude/settings.json..." -ForegroundColor Yellow
+Write-Host "[5/7] Writing .claude/settings.json..." -ForegroundColor Yellow
 
 $statuslineHook   = Join-Path $hooksDir "statusline-monitor.ps1"
 $precompactHook   = Join-Path $hooksDir "pre-compact.ps1"
@@ -679,9 +831,9 @@ if (Test-Path $settings) {
 # -----------------------------------------------------------------------
 # STEP 6: .gitignore
 # -----------------------------------------------------------------------
-Write-Host "[6/6] Updating .gitignore..." -ForegroundColor Yellow
+Write-Host "[6/7] Updating .gitignore..." -ForegroundColor Yellow
 $gitignore = Join-Path $root ".gitignore"
-$entries   = @(".claude/context-saves.log", ".claude/threshold-state.json", ".claude/usage-log.json", ".claude/pending-5h-alert.json")
+$entries   = @(".claude/context-saves.log", ".claude/threshold-state.json", ".claude/usage-log.json", ".claude/pending-5h-alert.json", ".claude/pending-context-save.json")
 if (Test-Path $gitignore) {
     $content = Get-Content $gitignore -Raw
     $toAdd   = $entries | Where-Object { $content -notlike "*$_*" }
@@ -697,6 +849,56 @@ if (Test-Path $gitignore) {
 }
 
 # -----------------------------------------------------------------------
+# STEP 7: CLAUDE.md pointer to CONTEXT.md
+# -----------------------------------------------------------------------
+# CONTEXT.md is not a convention Claude Code knows about - nothing reads it
+# automatically. Without a line in CLAUDE.md telling Claude to open it, the file
+# can be perfectly written and still never looked at. Always ask first: CLAUDE.md
+# is the user's file and appending to it uninvited is not ours to decide.
+Write-Host "[7/7] Checking CLAUDE.md pointer to CONTEXT.md..." -ForegroundColor Yellow
+
+$claudeMd    = Join-Path $root "CLAUDE.md"
+$pointerText = @"
+
+## Contexto de sessao
+
+- ``CONTEXT.md`` (raiz) - estado atual do desenvolvimento, atualizado automaticamente
+  pelo Claude Code Token Monitor. Leia no inicio de uma nova sessao antes de agir.
+"@
+
+$hasPointer = $false
+if (Test-Path $claudeMd) {
+    try { $hasPointer = ((Get-Content $claudeMd -Raw) -match 'CONTEXT\.md') } catch {}
+}
+
+if ($hasPointer) {
+    Write-Host "[--] CLAUDE.md already points to CONTEXT.md" -ForegroundColor Gray
+} elseif ($NoClaudeMdPrompt) {
+    Write-Host "[--] Skipped (-NoClaudeMdPrompt)" -ForegroundColor Gray
+} else {
+    $where  = if (Test-Path $claudeMd) { "append a pointer to your CLAUDE.md" } else { "create a CLAUDE.md with a pointer" }
+    $answer = ""
+    try {
+        Write-Host ""
+        Write-Host "      Nothing reads CONTEXT.md automatically - Claude Code only opens it" -ForegroundColor Gray
+        Write-Host "      if CLAUDE.md tells it to." -ForegroundColor Gray
+        $answer = Read-Host "      May I $where`? [y/N]"
+    } catch {
+        # -NonInteractive host: no prompt possible, so make no change
+        $answer = ""
+    }
+
+    if ($answer -match '^(y|yes|s|sim)$') {
+        $pointerText | Add-Content $claudeMd -Encoding UTF8
+        Write-Host "[OK] CLAUDE.md updated" -ForegroundColor Green
+    } else {
+        Write-Host "[--] Left CLAUDE.md untouched" -ForegroundColor Gray
+        Write-Host "      Add this line yourself so CONTEXT.md actually gets read:" -ForegroundColor Gray
+        Write-Host "      - CONTEXT.md (raiz) - leia no inicio de uma nova sessao" -ForegroundColor Gray
+    }
+}
+
+# -----------------------------------------------------------------------
 # DONE
 # -----------------------------------------------------------------------
 Write-Host ""
@@ -707,7 +909,7 @@ Write-Host ""
 Write-Host "Created:"
 Write-Host "  .claude/settings.json"
 Write-Host "  .claude/hooks/statusline-monitor.ps1   <- status bar"
-Write-Host "  .claude/hooks/stop-hook.ps1             <- relays the 5h rate-limit alert to Claude"
+Write-Host "  .claude/hooks/stop-hook.ps1             <- makes Claude write CONTEXT.md / relays the 5h alert"
 Write-Host "  .claude/hooks/pre-compact.ps1           <- saves before compaction"
 Write-Host "  .claude/hooks/save-context.ps1          <- shared save logic"
 Write-Host "  .claude/hooks/post-worktree-sync.ps1    <- copies monitor into new EnterWorktree worktrees"
@@ -716,7 +918,8 @@ Write-Host ""
 Write-Host "Status bar format:"
 Write-Host "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 Write-Host ""
-Write-Host "Thresholds: CONTEXT.md auto-saved when 70%, 85%, 95% of context is used"
+Write-Host "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
+Write-Host "            to rewrite CONTEXT.md with the real session state, not placeholders."
 Write-Host "5h rate-limit alert: default 96% (configurable via rate_limit_5h_threshold_pct in monitor-config.json)"
 Write-Host "Manual save: /save-context"
 Write-Host ""

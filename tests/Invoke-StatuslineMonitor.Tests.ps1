@@ -247,3 +247,83 @@ Describe "statusline-monitor.ps1 - alert levels" {
         $out | Should -Match 'CRIT'
     }
 }
+
+Describe "statusline-monitor.ps1 - context threshold marker" {
+    # statusLine stdout only reaches the terminal, so crossing a threshold cannot
+    # ask Claude for anything directly. It drops a marker instead, and stop-hook.ps1
+    # turns that into the decision:block that makes Claude write CONTEXT.md.
+
+    BeforeEach {
+        foreach ($f in @("threshold-state.json", "pending-context-save.json")) {
+            $p = Join-Path $Script:TmpClaude $f
+            if (Test-Path $p) { Remove-Item $p -Force }
+        }
+        $Script:Marker = Join-Path $Script:TmpClaude "pending-context-save.json"
+    }
+
+    It "drops the marker when a threshold is crossed" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:Marker | Should -Exist
+    }
+
+    It "records the trigger, threshold and pct that fired" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $m = Get-Content $Script:Marker -Raw | ConvertFrom-Json
+        $m.trigger   | Should -Be "threshold_85pct_used"
+        $m.threshold | Should -Be 85
+        $m.pct       | Should -Be 86
+        $m.createdAt | Should -BeGreaterThan 0
+    }
+
+    It "maps the 95% trigger to threshold 95" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 191000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $m = Get-Content $Script:Marker -Raw | ConvertFrom-Json
+        $m.threshold | Should -Be 95
+    }
+
+    It "does not drop a marker below 70%" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 80000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:Marker | Should -Not -Exist
+    }
+
+    It "does not re-drop the marker for a threshold that already fired" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        Remove-Item $Script:Marker -Force            # simulate the Stop hook consuming it
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:Marker | Should -Not -Exist
+    }
+
+    It "says it is asking Claude, not that it saved the file itself" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        $out  = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match 'asking Claude to write CONTEXT\.md'
+    }
+
+    It "clears a marker left stale for over an hour" {
+        [ordered]@{
+            pct = 86; threshold = 85; trigger = "threshold_85pct_used"
+            createdAt = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 7200
+        } | ConvertTo-Json | Out-File $Script:Marker -Encoding UTF8 -Force
+
+        # A payload below every threshold, so the elseif cleanup branch is the one that runs
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 80000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:Marker | Should -Not -Exist
+    }
+
+    It "keeps a fresh marker that the Stop hook has not consumed yet" {
+        [ordered]@{
+            pct = 86; threshold = 85; trigger = "threshold_85pct_used"
+            createdAt = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        } | ConvertTo-Json | Out-File $Script:Marker -Encoding UTF8 -Force
+
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 80000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:Marker | Should -Exist
+    }
+}
