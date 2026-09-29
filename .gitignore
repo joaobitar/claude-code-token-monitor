@@ -6,6 +6,7 @@
 .claude/save-done.txt
 .claude/pending-5h-alert.json
 .claude/pending-context-save.json
+.claude/pending-weekly-alert.json
 .claude/worktrees/
 
 # Temporary files

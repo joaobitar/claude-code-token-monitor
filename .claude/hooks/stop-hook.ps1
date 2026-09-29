@@ -31,6 +31,17 @@ if (Test-Path $alertFile) {
     } catch { Remove-Item $alertFile -Force -ErrorAction SilentlyContinue }
 }
 
+$weekFile = Join-Path $claudeDir "pending-weekly-alert.json"
+if (Test-Path $weekFile) {
+    try {
+        $week = Get-Content $weekFile -Raw | ConvertFrom-Json
+        Remove-Item $weekFile -Force -ErrorAction SilentlyContinue
+
+        # No restart-scheduling question here: the weekly reset is days away.
+        $reasons += "Uso de tokens da janela semanal atingiu $($week.pctWeek)% (limite configurado: $($week.threshold)%). Antes de encerrar o turno, garanta que o CONTEXT.md na raiz esteja atualizado com o estado real desta sessao, preenchendo as secoes $sections sem placeholders. Depois informe o usuario que o uso esta proximo do limite semanal e que a janela so renova em $($week.resetStr), para que ele decida como distribuir o trabalho restante."
+    } catch { Remove-Item $weekFile -Force -ErrorAction SilentlyContinue }
+}
+
 if ($reasons.Count -gt 0) {
     @{ decision = "block"; reason = ($reasons -join " ") } | ConvertTo-Json -Compress | Write-Host
 }

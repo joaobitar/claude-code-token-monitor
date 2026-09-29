@@ -1,6 +1,6 @@
 # Token Monitor Tests
 
-Automated tests for Claude Code Token Monitor v3.5 using **Pester v5**. 58 tests.
+Automated tests for Claude Code Token Monitor v3.7 using **Pester v5**. 131 tests.
 
 ## Quick start
 
@@ -17,10 +17,11 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 tests/
 ├── helpers/
 │   └── New-TestPayload.ps1             # JSON payload builder
-├── Invoke-StatuslineMonitor.Tests.ps1  # pct calculation, alert levels, cost, rate limits
+├── Invoke-StatuslineMonitor.Tests.ps1  # pct calculation, alert levels, cost, rate limits, context/weekly markers
 ├── Invoke-ThresholdLogic.Tests.ps1     # 70/85/95% state machine
-├── Invoke-SaveContext.Tests.ps1        # CONTEXT.md creation and log appending
-├── Invoke-Installer.Tests.ps1          # install-v3.ps1 file creation and merge logic
+├── Invoke-SaveContext.Tests.ps1        # CONTEXT.md creation, prose preserve and log appending
+├── Invoke-StopHook.Tests.ps1           # marker files -> decision:block (context, 5h, weekly)
+├── Invoke-Installer.Tests.ps1          # install-v3.ps1: files, merge logic, -NoHooks mode, hook sync with repo
 ├── Run-Tests.ps1                       # entry point
 └── README.md
 ```

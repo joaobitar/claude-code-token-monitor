@@ -20,10 +20,14 @@ Sistema de monitoramento de tokens para Claude Code CLI com save-context automá
 - Manualmente via `/save-context`
 - Notificação visível no status bar quando o save é acionado e quando conclui
 
-**Alerta de rate limit de 5h**
+**Alertas de rate limit (5h e semanal)**
 - Ao atingir um limite configurável (default **96%**) do rate limit de 5h, atualiza o `CONTEXT.md` e força Claude a avisar você e perguntar se quer agendar um reinício automático, sugerindo o horário do próximo reset
-- Configurável via `monitor-config.json` (liga/desliga e ajusta o percentual)
-- Não repete dentro da mesma janela de 5h — só rearma quando uma nova janela realmente começa
+- Ao atingir o mesmo limite (default **96%**) do rate limit **semanal**, atualiza o `CONTEXT.md` e força Claude a avisar você com a data/hora em que a janela renova — sem pergunta de reinício, porque o reset fica dias à frente
+- Cada alerta é configurável separadamente via `monitor-config.json` (liga/desliga e ajusta o percentual)
+- Nenhum dos dois repete dentro da mesma janela — só rearmam quando uma nova janela realmente começa
+
+**Modo monitor-only**
+- O instalador pergunta se você quer os hooks de `CONTEXT.md`. Respondendo não (ou passando `-NoHooks` / `--no-hooks`), só a barra de status é instalada — útil em projetos onde você quer ver os números sem a máquina de save-context
 
 **Porcentagem precisa**
 - Usa `Max(calcPct, apiPct)`:
@@ -44,14 +48,20 @@ Execute na raiz do projeto onde o Claude Code é usado:
 **Windows (PowerShell):**
 ```powershell
 powershell -ExecutionPolicy Bypass -File install-v3.ps1
+# só a barra de status, sem hooks de CONTEXT.md:
+powershell -ExecutionPolicy Bypass -File install-v3.ps1 -NoHooks
 ```
 
 **Linux / macOS:**
 ```bash
 bash install-v3.sh
+# só a barra de status, sem hooks de CONTEXT.md:
+bash install-v3.sh --no-hooks
 ```
 
-O installer:
+A primeira pergunta do installer é o **modo**: instalar os hooks de `CONTEXT.md` (`[Y/n]`) ou só a barra de status. Em execução não-interativa a resposta é sim; `-NoHooks` / `--no-hooks` força o modo monitor-only sem perguntar.
+
+O installer completo:
 1. Remove versões anteriores (arquivos antigos de hooks, state file)
 2. Cria `.claude/hooks/` e `.claude/commands/`
 3. Escreve os scripts de hook
@@ -59,6 +69,10 @@ O installer:
 5. Escreve `.claude/settings.json`
 6. Atualiza o `.gitignore` com os arquivos de runtime
 7. **Pergunta** se pode adicionar ao `CLAUDE.md` do projeto uma linha apontando para o `CONTEXT.md`
+
+No modo **monitor-only** ficam só os passos 1, 2, 3, 5 e 6 — e cada um faz menos: só `statusline-monitor.ps1`/`.sh` e `post-worktree-sync.ps1`/`.sh` são escritos (este último leva a barra de status para worktrees criadas com `EnterWorktree`, por isso fica), `settings.json` recebe o `statusLine` e só o hook `PostToolUse` do worktree sync, o `.gitignore` recebe só `threshold-state.json`/`usage-log.json`, e os três `save_on_*` do `monitor-config.json` são gravados como `false`. Se antes havia uma instalação completa, os hooks de contexto (`save-context`, `pre-compact`, `stop-hook`), o slash command e as entradas correspondentes em `settings.json.hooks` são removidos — entradas de hooks que não são nossas ficam intactas. Rodar o installer de novo e responder sim reativa tudo.
+
+Mesmo com um `save_on_*` ligado à mão, o statusline só dispara save/alerta se `save-context.ps1`/`.sh` existir ao lado dele — numa instalação monitor-only não existe, então nada é spawnado e nenhum marcador fica órfão.
 
 O passo 7 pergunta porque o `CLAUDE.md` é seu. Mas vale aceitar: `CONTEXT.md` não é uma convenção que o Claude Code conheça — sem essa linha, o arquivo é gerado e nunca lido. Se você recusar, o instalador mostra a linha para você adicionar manualmente depois. Em execução não-interativa (sem TTY, ou com `-NoClaudeMdPrompt` no Windows / `NO_CLAUDE_MD_PROMPT=1` no Unix) o passo é pulado sem alterar nada.
 
@@ -73,20 +87,21 @@ seu-projeto/
 ├── CONTEXT.md                      ← Gerado/atualizado automaticamente
 ├── .claude/
 │   ├── settings.json               ← statusLine + hooks (versionado)
-│   ├── monitor-config.json         ← Campos do display + flags da feature de 5h (editável)
+│   ├── monitor-config.json         ← Campos do display + flags save_on_* (editável)
 │   ├── threshold-state.json        ← Estado dos thresholds (runtime, gitignore)
 │   ├── context-saves.log           ← Log de saves (runtime, gitignore)
 │   ├── save-done.txt               ← Marcador temporário de conclusão de save (runtime)
 │   ├── pending-5h-alert.json       ← Marcador do alerta de 5h pendente (runtime, gitignore)
+│   ├── pending-weekly-alert.json   ← Marcador do alerta semanal pendente (runtime, gitignore)
 │   ├── pending-context-save.json   ← Marcador do save de contexto pendente (runtime, gitignore)
 │   ├── commands/
 │   │   └── save-context.md         ← Slash command /save-context
 │   └── hooks/
-│       ├── statusline-monitor.ps1  ← Status bar + threshold check 70/85/95 + 5h (Windows)
-│       ├── statusline-monitor.sh   ← Status bar + threshold check 70/85/95 + 5h (Unix)
+│       ├── statusline-monitor.ps1  ← Status bar + threshold check 70/85/95 + 5h + semanal (Windows)
+│       ├── statusline-monitor.sh   ← Status bar + threshold check 70/85/95 + 5h + semanal (Unix)
 │       ├── save-context.ps1/.sh    ← Snapshot de git + preserve das seções de prosa
 │       ├── pre-compact.ps1/.sh     ← Hook pré-compactação
-│       └── stop-hook.ps1/.sh       ← Faz Claude escrever o CONTEXT.md / relaia o alerta de 5h
+│       └── stop-hook.ps1/.sh       ← Faz Claude escrever o CONTEXT.md / relaia os alertas de rate limit
 ```
 
 ---
@@ -112,7 +127,7 @@ token_monitor (master) | ATN [##########----------] 73% (146k/200k) | 5h: 45%  r
 
 ## Configuração do display
 
-O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra de status e as flags da feature de alerta de 5h. É criado automaticamente pelo instalador com todos os campos habilitados.
+O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra de status e as flags das features de save/alerta. É criado automaticamente pelo instalador com todos os campos habilitados.
 
 ```json
 {
@@ -124,12 +139,21 @@ O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra 
   "show_week":    true,
   "show_cost":    true,
   "show_model":   true,
-  "save_on_5h_threshold":        true,
-  "rate_limit_5h_threshold_pct": 96
+  "save_on_context_threshold":       true,
+  "save_on_5h_threshold":            true,
+  "rate_limit_5h_threshold_pct":     96,
+  "save_on_weekly_threshold":        true,
+  "rate_limit_weekly_threshold_pct": 96
 }
 ```
 
-Basta editar o arquivo e salvar — a mudança entra em vigor na próxima mensagem, sem reiniciar o Claude Code. Reinstalar não sobrescreve o arquivo se ele já existir.
+| Chave | Efeito |
+|---|---|
+| `save_on_context_threshold` | Liga/desliga o save de `CONTEXT.md` em 70/85/95% de contexto |
+| `save_on_5h_threshold` / `rate_limit_5h_threshold_pct` | Liga/desliga o alerta de 5h e define o percentual |
+| `save_on_weekly_threshold` / `rate_limit_weekly_threshold_pct` | Liga/desliga o alerta semanal e define o percentual |
+
+Basta editar o arquivo e salvar — a mudança entra em vigor na próxima mensagem, sem reiniciar o Claude Code. Reinstalar não sobrescreve os campos de display; os três `save_on_*` são regravados de acordo com o modo escolhido (`true` na instalação completa, `false` no monitor-only) — se você desligou um deles à mão, reinstalar liga de volta.
 
 Quando um save é acionado, uma linha extra aparece acima da barra:
 
@@ -193,9 +217,9 @@ lastPct=65%  →  pct=87%
 
 ---
 
-## Alerta de rate limit de 5h
+## Alertas de rate limit (5h e semanal)
 
-Diferente dos thresholds de contexto, o rate limit de 5h não é apenas exibido — quando cruza o limite configurado, ele **interrompe o fluxo normal** para avisar você.
+Diferente dos thresholds de contexto, os rate limits de 5h e semanal não são apenas exibidos — quando cruzam o limite configurado, eles **interrompem o fluxo normal** para avisar você.
 
 **Como funciona:**
 
@@ -203,6 +227,8 @@ Diferente dos thresholds de contexto, o rate limit de 5h não é apenas exibido 
 2. No fim do turno atual, o hook `Stop` (`stop-hook.ps1`/`.sh`) lê esse marcador e responde ao Claude Code com `{"decision": "block", "reason": "..."}` — isso é o que força Claude a continuar em vez de encerrar normalmente
 3. Claude atualiza o `CONTEXT.md` com o estado real, relaia o aviso para você e pergunta se quer agendar um reinício automático, sugerindo o horário do próximo reset
 4. O marcador é apagado no consumo — o alerta não se repete dentro da mesma janela de 5h. Uma nova janela (detectada pela mudança do horário de reset) rearma o alerta
+
+O alerta **semanal** segue o mesmo caminho com `seven_day.used_percentage`, trigger `threshold_weekly_ratelimit`, marcador `.claude/pending-weekly-alert.json` e o estado `tWeek`/`lastWeekResetsAt`. Duas diferenças de propósito: o `resetStr` traz data e hora (`dd/MM HH:mm`), porque o reset fica dias à frente; e o `reason` não pergunta sobre agendar reinício — só avisa quando a janela renova, para você decidir como distribuir o trabalho restante.
 
 **Por que via `Stop` hook e não pela barra de status?** A barra de status (`statusLine`) só é renderizada no terminal — o texto nunca chega ao modelo. O hook `Stop` é o oposto: seu stdout é lido de volta pelo Claude Code e injetado na conversa. Por isso a detecção acontece num hook e o aviso é entregue pelo outro.
 
@@ -256,7 +282,7 @@ Os colchetes acima são só o esqueleto. Ao cruzar um threshold, é Claude quem 
 
 Os títulos de seção são em inglês de propósito: o modo preserve casa por nome exato para saber o que manter. Se você renomear uma seção, o texto dela é perdido no save seguinte.
 
-Triggers possíveis: `threshold_70pct_used`, `threshold_85pct_used`, `threshold_95pct_used`, `threshold_5h_ratelimit`, `pre_compact`, `manual`.
+Triggers possíveis: `threshold_70pct_used`, `threshold_85pct_used`, `threshold_95pct_used`, `threshold_5h_ratelimit`, `threshold_weekly_ratelimit`, `pre_compact`, `manual`.
 
 ---
 
@@ -272,7 +298,7 @@ Para inspecionar o payload bruto que o Claude Code envia ao hook:
 
 Útil para verificar os campos disponíveis (`budget_tokens`, `used_percentage`, `cache_creation_input_tokens`, etc.) e confirmar que o cálculo está correto.
 
-Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: crie `.claude/pending-5h-alert.json` com `{"pct5h":97,"threshold":96,"resetsAt":0,"resetStr":"HH:MM"}` e rode `stop-hook.ps1`/`.sh` manualmente — deve imprimir `{"decision":"block","reason":"..."}` e apagar o arquivo.
+Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: crie `.claude/pending-5h-alert.json` com `{"pct5h":97,"threshold":96,"resetsAt":0,"resetStr":"HH:MM"}` e rode `stop-hook.ps1`/`.sh` manualmente — deve imprimir `{"decision":"block","reason":"..."}` e apagar o arquivo. Para o semanal, o marcador é `.claude/pending-weekly-alert.json` com `{"pctWeek":97,"threshold":96,"resetsAt":0,"resetStr":"dd/MM HH:MM"}`.
 
 ---
 
@@ -300,10 +326,13 @@ Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: cr
 - A partir da v3.2, o monitor usa `Max(calcPct, used_percentage)` para nunca subestimar
 - Se ainda houver discrepância, execute o dump-statusline para ver os campos do payload
 
-**Alerta de 5h não dispara**
-- Confirme `save_on_5h_threshold: true` em `monitor-config.json`
-- Confirme que `rate_limit_5h_threshold_pct` está de fato abaixo do uso atual de 5h
-- Se já disparou nesta janela, `threshold-state.json` tem `t5h: true` — só rearma quando o horário de reset muda
+**Alerta de 5h / semanal não dispara**
+- Confirme `save_on_5h_threshold: true` (ou `save_on_weekly_threshold: true`) em `monitor-config.json` — uma instalação monitor-only grava os três `save_on_*` como `false`
+- Confirme que `rate_limit_5h_threshold_pct` / `rate_limit_weekly_threshold_pct` está de fato abaixo do uso atual
+- Se já disparou nesta janela, `threshold-state.json` tem `t5h: true` / `tWeek: true` — só rearma quando o horário de reset muda
+
+**Save de contexto não dispara em 70/85/95%**
+- Confirme `save_on_context_threshold: true` em `monitor-config.json`; reinstalar em modo completo liga de volta
 
 **Reinstalar / atualizar**
 ```powershell

@@ -23,6 +23,7 @@ BeforeAll {
 
     $Script:CtxMarker   = Join-Path $Script:TmpClaude "pending-context-save.json"
     $Script:AlertMarker = Join-Path $Script:TmpClaude "pending-5h-alert.json"
+    $Script:WeekMarker  = Join-Path $Script:TmpClaude "pending-weekly-alert.json"
 
     function Invoke-StopHook {
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -54,9 +55,14 @@ BeforeAll {
             ConvertTo-Json | Out-File $Script:AlertMarker -Encoding UTF8 -Force
     }
 
+    function New-WeekMarker {
+        [ordered]@{ pctWeek = 97; threshold = 96; resetsAt = 0; resetStr = "02/10 14:30" } |
+            ConvertTo-Json | Out-File $Script:WeekMarker -Encoding UTF8 -Force
+    }
+
     # Pester 5 rejects a BeforeEach in the root container, so each Describe calls this
     function Reset-Markers {
-        foreach ($f in @($Script:CtxMarker, $Script:AlertMarker)) {
+        foreach ($f in @($Script:CtxMarker, $Script:AlertMarker, $Script:WeekMarker)) {
             if (Test-Path $f) { Remove-Item $f -Force }
         }
     }
@@ -141,6 +147,35 @@ Describe "stop-hook.ps1 - pending 5h alert" {
     }
 }
 
+Describe "stop-hook.ps1 - pending weekly alert" {
+    BeforeEach { Reset-Markers }
+
+    It "emits decision:block naming the weekly window and its reset date" {
+        New-WeekMarker
+        $out = Invoke-StopHook | ConvertFrom-Json
+        $out.decision | Should -Be "block"
+        $out.reason   | Should -Match 'semanal'
+        $out.reason   | Should -Match '97%'
+        $out.reason   | Should -Match '02/10 14:30'
+    }
+
+    It "asks Claude to update CONTEXT.md" {
+        New-WeekMarker
+        (Invoke-StopHook | ConvertFrom-Json).reason | Should -Match 'CONTEXT\.md'
+    }
+
+    It "does not ask about scheduling a restart (the reset is days away)" {
+        New-WeekMarker
+        (Invoke-StopHook | ConvertFrom-Json).reason | Should -Not -Match 'reinicio'
+    }
+
+    It "consumes the marker" {
+        New-WeekMarker
+        Invoke-StopHook | Out-Null
+        $Script:WeekMarker | Should -Not -Exist
+    }
+}
+
 Describe "stop-hook.ps1 - both markers at once" {
     BeforeEach { Reset-Markers }
 
@@ -159,6 +194,17 @@ Describe "stop-hook.ps1 - both markers at once" {
         Invoke-StopHook | Out-Null
         $Script:CtxMarker   | Should -Not -Exist
         $Script:AlertMarker | Should -Not -Exist
+    }
+
+    It "combines all three reasons when the weekly marker is present too" {
+        New-CtxMarker
+        New-AlertMarker
+        New-WeekMarker
+        $out = Invoke-StopHook | ConvertFrom-Json
+        $out.reason | Should -Match 'janela de contexto'
+        $out.reason | Should -Match '5 horas'
+        $out.reason | Should -Match 'semanal'
+        $Script:WeekMarker | Should -Not -Exist
     }
 }
 

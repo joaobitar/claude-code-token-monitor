@@ -9,6 +9,7 @@ function New-TestPayload {
         [int]$Pct5h             = 0,
         [int]$PctWeek           = 0,
         [long]$ResetsAt         = 0,
+        [long]$ResetsAtWeek     = 0,
         [double]$TotalCostUsd   = 0,
         [string]$ModelName      = "Claude Sonnet 4.6",
         [string]$ProjectDir     = ""
@@ -39,6 +40,7 @@ function New-TestPayload {
             }
             seven_day = @{
                 used_percentage = $PctWeek
+                resets_at       = $ResetsAtWeek
             }
         }
         workspace = @{

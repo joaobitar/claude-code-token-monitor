@@ -27,7 +27,7 @@ saved_at: [timestamp ISO]
 # Context -- [nome do projeto]
 
 > Saved at: [timestamp ISO]
-> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | pre_compact]
+> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
 
 ## Git Log (last 15)
 [saída de git log --oneline -15, dentro de bloco de código]

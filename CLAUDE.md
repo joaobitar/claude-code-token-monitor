@@ -8,8 +8,11 @@ Sistema de monitoramento de tokens para Claude Code CLI. Instala hooks que:
 3. Salvam `CONTEXT.md` antes de compactação automática de sessão (pre-compact hook)
 4. Disponibilizam o slash command `/save-context` para save manual
 5. Ao cruzar um limite configurável (default 96%) do rate limit de 5h, salvam `CONTEXT.md` e forçam Claude a avisar o usuário e perguntar sobre agendar reinício automático (Stop hook)
+6. Ao cruzar um limite configurável (default 96%) do rate limit semanal, salvam `CONTEXT.md` e forçam Claude a avisar o usuário com a data/hora em que a janela renova (Stop hook, sem pergunta de reinício)
 
-**Versão atual**: 3.6 — `CONTEXT.md` deixa de ser salvo vazio nos thresholds. O hook não escreve mais as seções de prosa (ele não vê a conversa); ele deixa um marcador que o `stop-hook.ps1` converte em `decision:block`, obrigando Claude a reescrever o arquivo com o estado real da sessão. `save-context.ps1` passou a modo preserve, o instalador oferece adicionar o ponteiro de `CONTEXT.md` no `CLAUDE.md` do projeto, e a suíte foi de 58 para 89 testes.
+**Versão atual**: 3.7 — alerta de rate limit **semanal** espelhando o de 5h (`save_on_weekly_threshold`, `rate_limit_weekly_threshold_pct`, marcador `pending-weekly-alert.json`, estado `tWeek`/`lastWeekResetsAt`); nova chave `save_on_context_threshold` que desliga o save de 70/85/95% sem mexer no display; e **modo monitor-only** no instalador (pergunta `Install the CONTEXT.md hooks? [Y/n]`, ou `-NoHooks` / `--no-hooks`), que instala só a barra de status e grava os três `save_on_*` como `false`. Suíte foi de 89 para 131 testes, incluindo um que compara os hooks gerados pelo instalador com os do repo.
+
+**Versão anterior**: 3.6 — `CONTEXT.md` deixa de ser salvo vazio nos thresholds. O hook não escreve mais as seções de prosa (ele não vê a conversa); ele deixa um marcador que o `stop-hook.ps1` converte em `decision:block`, obrigando Claude a reescrever o arquivo com o estado real da sessão. `save-context.ps1` passou a modo preserve, o instalador oferece adicionar o ponteiro de `CONTEXT.md` no `CLAUDE.md` do projeto.
 
 ---
 
@@ -30,9 +33,10 @@ token_monitor/
     ├── save-done.txt                 ← Marcador temporário de conclusão de save (runtime)
     ├── pending-5h-alert.json         ← Marcador runtime: alerta de 5h pendente pro stop-hook.ps1 consumir (gitignored)
     ├── pending-context-save.json     ← Marcador runtime: threshold de contexto cruzado, stop-hook.ps1 consome (gitignored)
+    ├── pending-weekly-alert.json     ← Marcador runtime: alerta semanal pendente pro stop-hook.ps1 consumir (gitignored)
     ├── monitor-config.json           ← Configuração de campos do display (editável pelo usuário)
     ├── hooks/
-    │   ├── statusline-monitor.ps1   ← Status bar + threshold check 70/85/95 + 5h (ponto central)
+    │   ├── statusline-monitor.ps1   ← Status bar + threshold check 70/85/95 + 5h + semanal (ponto central)
     │   ├── save-context.ps1         ← Snapshot de git + preserve das seções de prosa do CONTEXT.md
     │   ├── pre-compact.ps1          ← Hook PreCompact
     │   └── stop-hook.ps1            ← Hook Stop — converte os marcadores em decision:block pro modelo
@@ -58,7 +62,12 @@ Claude Code (a cada mensagem)
       ├── Verifica threshold de rate limit 5h (default 96%, configurável) vs pct5h do payload
       │     └── Se cruzado → Start-Process save-context.ps1 (background) +
       │         escreve .claude/pending-5h-alert.json
+      ├── Verifica threshold de rate limit semanal (default 96%, configurável) vs pctWeek do payload
+      │     └── Se cruzado → Start-Process save-context.ps1 (background) +
+      │         escreve .claude/pending-weekly-alert.json
       └── Imprime status bar no stdout
+      (cada um dos três blocos acima é desligado pela sua chave save_on_* no monitor-config.json;
+       no modo monitor-only as três são false e só a barra é impressa)
 
 Claude Code (PreCompact)
   → pre-compact.ps1
@@ -70,8 +79,10 @@ Claude Code (Stop — a cada vez que Claude terminaria o turno)
       │     Claude reescrever o CONTEXT.md com o estado real da sessão
       ├── Se .claude/pending-5h-alert.json existe → consome, apaga, e manda avisar
       │     o usuário e perguntar sobre agendar reinício
+      ├── Se .claude/pending-weekly-alert.json existe → consome, apaga, e manda avisar
+      │     o usuário com a data/hora em que a janela semanal renova (sem pergunta de reinício)
       ├── Se algum marcador existia → responde {"decision":"block","reason":"..."}
-      │     no stdout (os dois reasons são concatenados se ambos dispararem)
+      │     no stdout (os reasons são concatenados se mais de um disparar)
       └── Senão → exit 0 normal
 
 Claude Code (/save-context)
@@ -116,6 +127,15 @@ O contador de seções preservadas vai pro stdout e pro `context-saves.log` (`pr
 - **Rearme por janela, não por queda de porcentagem**: como `pct5h` pode oscilar sem a janela realmente resetar, o rearme (`t5h = false`) só acontece quando `rate_limits.five_hour.resets_at` muda de valor — isto é, quando uma nova janela de 5h realmente começa. Isso evita duplicar o alerta dentro da mesma janela.
 - Ao cruzar o threshold: roda `save-context.ps1` em background (trigger `threshold_5h_ratelimit`) e escreve `.claude/pending-5h-alert.json` com `{pct5h, threshold, resetsAt, resetStr}` para o `stop-hook.ps1` consumir
 
+### Regra de threshold (rate limit semanal)
+
+Espelho do 5h, com nomes próprios para nada colidir:
+- Estado: `tWeek` e `lastWeekResetsAt` no mesmo `threshold-state.json`; rearme só quando `rate_limits.seven_day.resets_at` muda
+- Config: `save_on_weekly_threshold` (default `true`) e `rate_limit_weekly_threshold_pct` (default `96`)
+- Ao cruzar: `save-context.ps1` em background (trigger `threshold_weekly_ratelimit`) + `.claude/pending-weekly-alert.json` com `{pctWeek, threshold, resetsAt, resetStr}`
+- `resetStr` é `dd/MM HH:mm` (não só `HH:mm`): o reset semanal fica dias à frente, só a hora não diz nada
+- O `reason` do `stop-hook.ps1` **não** pergunta sobre agendar reinício — não faz sentido agendar algo para daqui a dias. Ele avisa quando a janela renova e deixa o usuário decidir como distribuir o trabalho
+
 ### Cálculo de porcentagem
 
 ```
@@ -139,11 +159,26 @@ Nunca use `Get-Location` ou paths do payload JSON para escrever arquivos — sã
 
 ### Configuração de display
 
-O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra. É lido a cada invocação do `statusline-monitor.ps1`; qualquer campo ausente tem `true` como default. O instalador cria o arquivo com todos os campos habilitados, mas **não sobrescreve** se já existir — configuração do usuário é preservada em reinstalls.
+O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra. É lido a cada invocação do `statusline-monitor.ps1`; qualquer campo ausente tem `true` como default. O instalador cria o arquivo com todos os campos habilitados e, em reinstalls, só acrescenta chaves que faltam — com uma exceção deliberada, descrita abaixo.
 
 Campos disponíveis: `show_repo`, `show_branch`, `show_context`, `show_5h`, `show_reset`, `show_week`, `show_cost`, `show_model`.
 
-Campos de feature (não são de display, mas moram no mesmo arquivo): `save_on_5h_threshold` (bool, default `true`) e `rate_limit_5h_threshold_pct` (int, default `96`) — controlam o alerta de rate limit 5h descrito abaixo.
+Campos de feature (não são de display, mas moram no mesmo arquivo):
+- `save_on_context_threshold` (bool, default `true`) — liga/desliga o save de `CONTEXT.md` em 70/85/95%. O estado dos thresholds continua sendo rastreado; só o spawn do `save-context.ps1` e o marcador deixam de acontecer
+- `save_on_5h_threshold` (bool, default `true`) e `rate_limit_5h_threshold_pct` (int, default `96`) — alerta de rate limit 5h
+- `save_on_weekly_threshold` (bool, default `true`) e `rate_limit_weekly_threshold_pct` (int, default `96`) — alerta de rate limit semanal
+
+**As três chaves `save_on_*` pertencem ao modo de instalação**, não ao usuário: o instalador as regrava a cada execução (`true` no modo completo, `false` no monitor-only). Motivo: um projeto monitor-only não tem `save-context.ps1` nem Stop hook, então um `save_on_*` ligado ali faria o statusline spawnar um script inexistente e deixar marcadores que ninguém consome. E o caminho inverso (monitor-only → completo) precisa religar tudo sem o usuário lembrar de editar o JSON. Se o usuário desligar um `save_on_*` à mão, reinstalar liga de volta — está documentado no README.
+
+### Modo monitor-only do instalador
+
+Primeira pergunta do `install-v3.ps1` / `install-v3.sh`: `Install the CONTEXT.md hooks? [Y/n]`. Em host não-interativo (a suíte de testes roda com `-NonInteractive`; no `.sh`, sem TTY) a resposta é sim. `-NoHooks` / `--no-hooks` força monitor-only sem perguntar.
+
+No monitor-only, o instalador escreve `statusline-monitor.ps1`, `post-worktree-sync.ps1`, `monitor-config.json` (com `save_on_*` = false) e, no `settings.json`, o `statusLine` mais o hook `PostToolUse` do worktree sync; o `.gitignore` recebe só `threshold-state.json`/`usage-log.json`; os passos 4 (slash command) e 7 (ponteiro no CLAUDE.md) não rodam, e a numeração `[n/N]` é dinâmica (`Write-Step`). Se havia instalação completa antes, o STEP 1 apaga os três hooks de contexto (`save-context`, `pre-compact`, `stop-hook`), o `commands/save-context.md` e os marcadores pendentes, e o STEP 5 remove de `settings.json.hooks` **só** as entradas cujo `command` aponta para `hooks/<nosso arquivo>` (`Remove-OurHookEntries`, ancorado no diretório para não pegar um `my-stop-hook.ps1` de terceiro) — hooks de terceiros ficam.
+
+**`post-worktree-sync` é feature do monitor, não de contexto** — ele copia hooks, `monitor-config.json` e o `statusLine` para worktrees novas. Por isso fica nos dois modos; removê-lo no monitor-only apagaria a barra dentro de worktrees sem aviso.
+
+**Guarda estrutural**: `statusline-monitor.ps1` só spawna `save-context.ps1` e só deixa marcador se `Test-Path` no script passar. Isso vale para os três gatilhos (contexto, 5h, semanal). É o que garante o invariante do monitor-only mesmo se o usuário ligar um `save_on_*` à mão no JSON.
 
 ### Notificação de save-context
 
@@ -151,7 +186,7 @@ Quando um threshold dispara, `statusline-monitor.ps1` imprime uma linha extra ac
 ```
 Context at 86% - asking Claude to write CONTEXT.md (trigger: threshold_85pct_used)...
 ```
-A redação importa: o statusline não salva o arquivo, ele pede. Dizer "Saving CONTEXT.md" (como era até a v3.5) mentia sobre o que estava acontecendo.
+A redação importa: o statusline não salva o arquivo, ele pede. Dizer "Saving CONTEXT.md" (como era até a v3.5) mentia sobre o que estava acontecendo. As linhas de rate limit dizem `asking Claude to update CONTEXT.md` pelo mesmo motivo. `$saveNotify` é um array: se contexto e rate limit cruzarem na mesma invocação, as duas linhas saem.
 
 Quando `save-context.ps1` conclui, escreve `.claude/save-done.txt` com o horário (`HH:mm:ss`). Na próxima invocação do status bar, o arquivo é lido, exibido como `CONTEXT.md saved at HH:MM:SS`, e deletado.
 
@@ -187,6 +222,8 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 4. Para testar o threshold, edite temporariamente `threshold-state.json` para forçar um threshold a disparar
 5. Para testar o alerta de 5h isolado (sem esperar o rate limit real chegar em 96%): crie manualmente `.claude/pending-5h-alert.json` com `{"pct5h":97,"threshold":96,"resetsAt":0,"resetStr":"HH:MM"}` e rode `.claude\hooks\stop-hook.ps1` — deve imprimir o JSON `{"decision":"block","reason":"..."}` e apagar o arquivo
 6. Para testar o save de contexto isolado: crie `.claude/pending-context-save.json` com `{"pct":86,"threshold":85,"trigger":"threshold_85pct_used","createdAt":0}` e rode `.claude\hooks\stop-hook.ps1` — mesmo comportamento, com o `reason` mandando reescrever o CONTEXT.md
+6b. Para o alerta semanal: `.claude/pending-weekly-alert.json` com `{"pctWeek":97,"threshold":96,"resetsAt":0,"resetStr":"02/10 14:30"}` — o `reason` fala em "janela semanal" e não menciona reinício
+6c. Para o modo monitor-only do instalador: rode `install-v3.ps1 -NoHooks` num diretório temporário e confira que só `statusline-monitor.ps1` existe em `.claude/hooks/` e que `settings.json` não tem a chave `hooks`
 7. Para testar o preserve: escreva prosa real numa seção do `CONTEXT.md`, rode `.claude\hooks\save-context.ps1 -Trigger manual -ProjectRoot <raiz>` e confira que o stdout diz `N prose sections preserved` com `N >= 1` e que a prosa continua no arquivo
 
 ### Suíte de testes (Pester)
@@ -195,7 +232,8 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 ```
 
-89 testes em 5 arquivos. Regras dos testes:
+131 testes em 5 arquivos. Regras dos testes:
+- `Invoke-Installer.Tests.ps1` compara os hooks gerados pelo instalador com os de `.claude/hooks/` (`statusline-monitor.ps1` e `stop-hook.ps1`). Se você editar um hook e esquecer o instalador (ou vice-versa), esse teste falha — é a rede de segurança da regra "edite os dois".
 - `tests/helpers/New-TestPayload.ps1` monta o payload — mantenha os nomes de campo iguais aos do payload real (`context_window_size`, não `budget_tokens`). Divergência aqui faz todo teste de porcentagem passar a ver budget 0 e falhar em bloco.
 - Os testes que executam `statusline-monitor.ps1` ou `stop-hook.ps1` copiam o script para um `.claude/hooks/` temporário com `monitor-config.json` próprio. Nunca rode o script do repo real numa asserção: `$PSScriptRoot` faria ele ler a config da máquina do dev (ex: `show_cost: false`), escrever `threshold-state.json` no projeto e consumir marcadores de verdade.
 - Pester 5 rejeita `BeforeEach` no container raiz de um `.Tests.ps1`. Defina um helper no `BeforeAll` e chame `BeforeEach { Helper }` dentro de cada `Describe` (ver `Invoke-StopHook.Tests.ps1`).
@@ -229,7 +267,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 - Não use `Get-Location` ou `$env:CLAUDE_PROJECT_DIR` para resolver o path do projeto dentro dos hooks — use `$PSScriptRoot`
 - Não edite apenas os arquivos de hook sem replicar no instalador — o instalador sobrescreve os hooks no próximo `install-v3.ps1`
 - Não adicione lógica pesada no status bar — ele é chamado a cada mensagem e atrasos são perceptíveis
-- Não commite `threshold-state.json`, `context-saves.log`, `pending-5h-alert.json` ou `pending-context-save.json` — estão no `.gitignore`
+- Não commite `threshold-state.json`, `context-saves.log`, `pending-5h-alert.json`, `pending-weekly-alert.json` ou `pending-context-save.json` — estão no `.gitignore`
+- Não transforme os `save_on_*` em "preservados no reinstall" como os `show_*` — eles pertencem ao modo de instalação (ver "Configuração de display"). Quem quiser desligar uma feature sem reinstalar edita o JSON; quem reinstala escolhe o modo
 - Não faça o `stop-hook.ps1` calcular pct sozinho — ele não tem `context_window` nem `rate_limits` no payload; ele só consome os marcadores que o `statusline-monitor.ps1` escreveu
 - **Não volte a gerar as seções de prosa do `CONTEXT.md` dentro do script.** Já foi tentado até a v3.5 e é o bug que a v3.6 conserta: o script não vê a conversa, então o resultado é sempre `[placeholder]` — e, com `-Force`, destruindo o que Claude tinha escrito. Se precisar de mais conteúdo no arquivo, mude o `reason` do `stop-hook.ps1`, não o template do script.
 - Não mude os nomes das seções em só um dos lados (`save-context.ps1` / `save-context.sh` / `.claude/commands/save-context.md`) — o preserve casa por nome, e divergência faz a prosa ser perdida silenciosamente no próximo save

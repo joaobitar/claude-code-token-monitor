@@ -7,7 +7,9 @@
 
 param(
     # Skip the CLAUDE.md pointer prompt (unattended installs and the test suite)
-    [switch]$NoClaudeMdPrompt
+    [switch]$NoClaudeMdPrompt,
+    # Monitor-only install: status bar without the CONTEXT.md hooks (skips the prompt)
+    [switch]$NoHooks
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -25,9 +27,46 @@ Write-Host "Project: $root"
 Write-Host ""
 
 # -----------------------------------------------------------------------
+# STEP 0: Install mode - full (status bar + CONTEXT.md hooks) or monitor-only
+# -----------------------------------------------------------------------
+# Some projects only want the status bar. Without the hooks there is no
+# save-context.ps1 to spawn and no Stop hook to relay alerts, so the mode also
+# decides the save_on_* flags written to monitor-config.json below.
+$InstallHooks = -not $NoHooks
+# -NonInteractive host (test suite, CI): Read-Host would throw, so keep the full install.
+# -NoClaudeMdPrompt is the documented "unattended" switch, so it skips this prompt too.
+$nonInteractive = @([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-NonI' }).Count -gt 0
+if (-not $NoHooks -and -not $nonInteractive -and -not $NoClaudeMdPrompt) {
+    try {
+        Write-Host "The monitor can run as a status bar only, or also install the CONTEXT.md hooks" -ForegroundColor Gray
+        Write-Host "(auto-save at 70/85/95% context, PreCompact, Stop, /save-context, rate-limit alerts)." -ForegroundColor Gray
+        $answer = Read-Host "Install the CONTEXT.md hooks? [Y/n]"
+        if ($answer -match '^(n|no|nao)$') { $InstallHooks = $false }
+        Write-Host ""
+    } catch {
+        $InstallHooks = $true
+    }
+}
+$modeLabel = if ($InstallHooks) { "full (status bar + CONTEXT.md hooks)" } else { "monitor-only (status bar)" }
+Write-Host "Mode: $modeLabel" -ForegroundColor Cyan
+Write-Host ""
+
+$totalSteps = if ($InstallHooks) { 7 } else { 5 }
+$script:stepNo = 0
+function Write-Step([string]$Message) {
+    $script:stepNo++
+    Write-Host "[$script:stepNo/$totalSteps] $Message" -ForegroundColor Yellow
+}
+
+# Files that only exist in a full install; a monitor-only install removes them.
+# post-worktree-sync.ps1 is NOT in this list: it copies the status bar into new
+# EnterWorktree worktrees, which a monitor-only install wants just as much.
+$contextHookFiles = @("save-context.ps1", "pre-compact.ps1", "stop-hook.ps1")
+
+# -----------------------------------------------------------------------
 # STEP 1: Clean up previous install
 # -----------------------------------------------------------------------
-Write-Host "[1/7] Cleaning up previous install..." -ForegroundColor Yellow
+Write-Step "Cleaning up previous install..."
 
 $cleaned = $false
 
@@ -47,6 +86,29 @@ if (Test-Path $oldDir) {
     }
 }
 
+# Monitor-only: a previous full install leaves hooks that would now be orphaned
+if (-not $InstallHooks) {
+    foreach ($h in $contextHookFiles) {
+        $p = Join-Path $hooksDir $h
+        if (Test-Path $p) {
+            Remove-Item -Force $p
+            Write-Host "      Removed context hook: $h" -ForegroundColor Gray; $cleaned = $true
+        }
+    }
+    $oldCmd = Join-Path $cmdsDir "save-context.md"
+    if (Test-Path $oldCmd) {
+        Remove-Item -Force $oldCmd
+        Write-Host "      Removed /save-context slash command" -ForegroundColor Gray; $cleaned = $true
+    }
+    if ((Test-Path $cmdsDir) -and -not (Get-ChildItem $cmdsDir -Force | Select-Object -First 1)) {
+        Remove-Item -Force $cmdsDir
+    }
+    foreach ($m in @("pending-context-save.json", "pending-5h-alert.json", "pending-weekly-alert.json")) {
+        $p = Join-Path $claudeDir $m
+        if (Test-Path $p) { Remove-Item -Force $p; $cleaned = $true }
+    }
+}
+
 # Reset threshold state so all thresholds fire fresh after reinstall
 $oldState = Join-Path $claudeDir "threshold-state.json"
 if (Test-Path $oldState) {
@@ -60,9 +122,9 @@ Write-Host "[OK] Cleanup done" -ForegroundColor Green
 # -----------------------------------------------------------------------
 # STEP 2: Create directories
 # -----------------------------------------------------------------------
-Write-Host "[2/7] Creating .claude/hooks/ and .claude/commands/..." -ForegroundColor Yellow
+if ($InstallHooks) { Write-Step "Creating .claude/hooks/ and .claude/commands/..." } else { Write-Step "Creating .claude/hooks/..." }
 New-Item -ItemType Directory -Path $hooksDir -Force | Out-Null
-New-Item -ItemType Directory -Path $cmdsDir  -Force | Out-Null
+if ($InstallHooks) { New-Item -ItemType Directory -Path $cmdsDir -Force | Out-Null }
 Write-Host "[OK] Directories ready" -ForegroundColor Green
 
 # -----------------------------------------------------------------------
@@ -72,17 +134,24 @@ Write-Host "[OK] Directories ready" -ForegroundColor Green
 # -----------------------------------------------------------------------
 $cfgFile = Join-Path $claudeDir "monitor-config.json"
 $defaultCfg = [ordered]@{
-    show_repo                   = $true
-    show_branch                 = $true
-    show_context                = $true
-    show_5h                     = $true
-    show_reset                  = $true
-    show_week                   = $true
-    show_cost                   = $true
-    show_model                  = $true
-    save_on_5h_threshold        = $true
-    rate_limit_5h_threshold_pct = 96
+    show_repo                       = $true
+    show_branch                     = $true
+    show_context                    = $true
+    show_5h                         = $true
+    show_reset                      = $true
+    show_week                       = $true
+    show_cost                       = $true
+    show_model                      = $true
+    save_on_context_threshold       = $InstallHooks
+    save_on_5h_threshold            = $InstallHooks
+    rate_limit_5h_threshold_pct     = 96
+    save_on_weekly_threshold        = $InstallHooks
+    rate_limit_weekly_threshold_pct = 96
 }
+# The install mode owns these three: they are rewritten on every install so a
+# monitor-only project never spawns hooks it does not have, and a later full
+# install turns the features back on. Every other key is the user's.
+$modeKeys = @("save_on_context_threshold", "save_on_5h_threshold", "save_on_weekly_threshold")
 
 if (-not (Test-Path $cfgFile)) {
     $defaultCfg | ConvertTo-Json | Out-File $cfgFile -Encoding UTF8
@@ -98,9 +167,17 @@ if (-not (Test-Path $cfgFile)) {
                 $missing += $key
             }
         }
-        if ($missing.Count -gt 0) {
+        $flipped = @()
+        foreach ($key in $modeKeys) {
+            if ([bool]$existing.$key -ne $InstallHooks) {
+                $existing | Add-Member -MemberType NoteProperty -Name $key -Value $InstallHooks -Force
+                $flipped += $key
+            }
+        }
+        if ($missing.Count -gt 0 -or $flipped.Count -gt 0) {
             $existing | ConvertTo-Json | Out-File $cfgFile -Encoding UTF8
-            Write-Host "[OK] .claude/monitor-config.json updated with new fields: $($missing -join ', ')" -ForegroundColor Green
+            if ($missing.Count -gt 0) { Write-Host "[OK] .claude/monitor-config.json updated with new fields: $($missing -join ', ')" -ForegroundColor Green }
+            if ($flipped.Count -gt 0) { Write-Host "[OK] .claude/monitor-config.json set $($flipped -join ', ') = $($InstallHooks.ToString().ToLower()) for this install mode" -ForegroundColor Green }
         } else {
             Write-Host "[OK] .claude/monitor-config.json kept (already up to date)" -ForegroundColor Green
         }
@@ -112,7 +189,7 @@ if (-not (Test-Path $cfgFile)) {
 # -----------------------------------------------------------------------
 # STEP 3: Hook scripts
 # -----------------------------------------------------------------------
-Write-Host "[3/7] Writing hook scripts..." -ForegroundColor Yellow
+Write-Step "Writing hook scripts..."
 
 # ---- statusline-monitor.ps1 ----
 # Reads JSON from stdin, prints one status line.
@@ -150,10 +227,16 @@ $model = if ($json.model.display_name) { $json.model.display_name } else { "Clau
 $pct5h      = if ($null -ne $json.rate_limits.five_hour.used_percentage) { [int]$json.rate_limits.five_hour.used_percentage } else { 0 }
 $pctWeek    = if ($null -ne $json.rate_limits.seven_day.used_percentage) { [int]$json.rate_limits.seven_day.used_percentage } else { 0 }
 $resetsAt   = if ($null -ne $json.rate_limits.five_hour.resets_at)       { [long]$json.rate_limits.five_hour.resets_at }       else { 0 }
+$resetsAtWk = if ($null -ne $json.rate_limits.seven_day.resets_at)       { [long]$json.rate_limits.seven_day.resets_at }       else { 0 }
 
 $resetStr = "?"
 if ($resetsAt -gt 0) {
     try { $resetStr = [DateTimeOffset]::FromUnixTimeSeconds($resetsAt).ToLocalTime().ToString("HH:mm") } catch {}
+}
+# Weekly reset is days away, so it carries the date too
+$resetStrWk = "?"
+if ($resetsAtWk -gt 0) {
+    try { $resetStrWk = [DateTimeOffset]::FromUnixTimeSeconds($resetsAtWk).ToLocalTime().ToString("dd/MM HH:mm") } catch {}
 }
 
 # ── Git info ───────────────────────────────────────────────────────────────
@@ -173,29 +256,35 @@ $claudeDir   = Split-Path $PSScriptRoot -Parent  # .claude/
 $projectRoot = Split-Path $claudeDir -Parent     # project root
 
 $saveDoneFile = Join-Path $claudeDir "save-done.txt"
-$saveNotify = ""
+$saveNotify = @()
 if (Test-Path $saveDoneFile) {
     try {
-        $saveNotify = "CONTEXT.md saved at " + (Get-Content $saveDoneFile -Raw).Trim()
+        $saveNotify += "CONTEXT.md saved at " + (Get-Content $saveDoneFile -Raw).Trim()
         Remove-Item $saveDoneFile -Force -ErrorAction SilentlyContinue
     } catch {}
 }
 
-# -- Display config (also holds the 5h-threshold feature flags) --
+# -- Display config (also holds the save_on_* feature flags) --
 $cfgFile = Join-Path $claudeDir "monitor-config.json"
-$cfg = @{ show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true; save_on_5h_threshold=$true; rate_limit_5h_threshold_pct=96 }
+$cfg = @{
+    show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true
+    save_on_context_threshold=$true
+    save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
+    save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
+}
 if (Test-Path $cfgFile) {
     try {
         $c = Get-Content $cfgFile -Raw | ConvertFrom-Json
-        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_5h_threshold')) {
+        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_context_threshold','save_on_5h_threshold','save_on_weekly_threshold')) {
             if ($null -ne $c.$k) { $cfg[$k] = [bool]$c.$k }
         }
-        if ($null -ne $c.rate_limit_5h_threshold_pct) { $cfg['rate_limit_5h_threshold_pct'] = [int]$c.rate_limit_5h_threshold_pct }
+        if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
+        if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
     } catch {}
 }
 
 $stateFile = Join-Path $claudeDir "threshold-state.json"
-$state = @{ t70 = $false; t85 = $false; t95 = $false; lastPct = 0; t5h = $false; last5hResetsAt = 0 }
+$state = @{ t70 = $false; t85 = $false; t95 = $false; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
 if (Test-Path $stateFile) {
     try {
         $s = Get-Content $stateFile -Raw | ConvertFrom-Json
@@ -205,6 +294,8 @@ if (Test-Path $stateFile) {
         if ($null -ne $s.lastPct)        { $state.lastPct        = [int]$s.lastPct }
         if ($null -ne $s.t5h)            { $state.t5h            = [bool]$s.t5h }
         if ($null -ne $s.last5hResetsAt) { $state.last5hResetsAt = [long]$s.last5hResetsAt }
+        if ($null -ne $s.tWeek)            { $state.tWeek            = [bool]$s.tWeek }
+        if ($null -ne $s.lastWeekResetsAt) { $state.lastWeekResetsAt = [long]$s.lastWeekResetsAt }
     } catch {}
 }
 
@@ -235,9 +326,22 @@ if ($resetsAt -gt 0 -and $state.last5hResetsAt -gt 0 -and $resetsAt -ne $state.l
 }
 if ($resetsAt -gt 0) { $state.last5hResetsAt = $resetsAt }
 
-if ($cfg.save_on_5h_threshold -and $pct5h -ge $cfg.rate_limit_5h_threshold_pct -and -not $state.t5h) {
+if ($cfg.save_on_5h_threshold -and $pct5h -ge $cfg.rate_limit_5h_threshold_pct -and -not $state.t5h -and (Test-Path (Join-Path $hooksDir "save-context.ps1"))) {
     $state.t5h = $true
     $trigger5h = $true
+}
+
+# -- Weekly rate-limit threshold (default 96%, configurable via rate_limit_weekly_threshold_pct) --
+# Same re-arm rule as 5h: only a changed seven_day.resets_at means a new window.
+$triggerWeek = $false
+if ($resetsAtWk -gt 0 -and $state.lastWeekResetsAt -gt 0 -and $resetsAtWk -ne $state.lastWeekResetsAt) {
+    $state.tWeek = $false
+}
+if ($resetsAtWk -gt 0) { $state.lastWeekResetsAt = $resetsAtWk }
+
+if ($cfg.save_on_weekly_threshold -and $pctWeek -ge $cfg.rate_limit_weekly_threshold_pct -and -not $state.tWeek -and (Test-Path (Join-Path $hooksDir "save-context.ps1"))) {
+    $state.tWeek = $true
+    $triggerWeek = $true
 }
 
 if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null }
@@ -245,9 +349,16 @@ $state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
 
 $pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
 
+# save_on_context_threshold=false (monitor-only install): the 70/85/95 state is still
+# tracked above, but nothing is spawned and no marker is dropped. Same when
+# save-context.ps1 itself is absent: a monitor-only install has no Stop hook to
+# consume a marker, whatever a hand-edited config says.
+$saveScript = Join-Path $hooksDir "save-context.ps1"
+$canSave    = Test-Path $saveScript
+if ($trigger -and (-not $cfg.save_on_context_threshold -or -not $canSave)) { $trigger = $null }
+
 if ($trigger) {
-    $saveNotify = "Context at ${pct}% - asking Claude to write CONTEXT.md (trigger: $trigger)..."
-    $saveScript = Join-Path $hooksDir "save-context.ps1"
+    $saveNotify += "Context at ${pct}% - asking Claude to write CONTEXT.md (trigger: $trigger)..."
 
     # Snapshot first: this only refreshes the git blocks (and preserves any prose
     # already in the file), so there is always something on disk immediately.
@@ -286,8 +397,7 @@ elseif (Test-Path $pendingCtxFile) {
 }
 
 if ($trigger5h) {
-    $saveNotify = "5h rate limit at ${pct5h}% (reset ${resetStr}) - saving CONTEXT.md..."
-    $saveScript = Join-Path $hooksDir "save-context.ps1"
+    $saveNotify += "5h rate limit at ${pct5h}% (reset ${resetStr}) - asking Claude to update CONTEXT.md..."
     Start-Process powershell -ArgumentList @(
         "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", $saveScript,
@@ -304,6 +414,24 @@ if ($trigger5h) {
         resetStr  = $resetStr
     }
     $alertObj | ConvertTo-Json | Out-File (Join-Path $claudeDir "pending-5h-alert.json") -Encoding UTF8 -Force
+}
+
+if ($triggerWeek) {
+    $saveNotify += "Weekly rate limit at ${pctWeek}% (reset ${resetStrWk}) - asking Claude to update CONTEXT.md..."
+    Start-Process powershell -ArgumentList @(
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", $saveScript,
+        "-Trigger", "threshold_weekly_ratelimit",
+        "-ProjectRoot", $projectRoot
+    ) -WindowStyle Hidden
+
+    $alertObj = [ordered]@{
+        pctWeek   = $pctWeek
+        threshold = $cfg.rate_limit_weekly_threshold_pct
+        resetsAt  = $resetsAtWk
+        resetStr  = $resetStrWk
+    }
+    $alertObj | ConvertTo-Json | Out-File (Join-Path $claudeDir "pending-weekly-alert.json") -Encoding UTF8 -Force
 }
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -359,11 +487,13 @@ if ($cfg.show_week)  { $parts += "$e[34mWeek: ${pctWeek}%$reset" }
 if ($cfg.show_cost)  { $parts += "$e[33m${costStr}$reset" }
 if ($cfg.show_model) { $parts += "$e[36m${model}$reset" }
 
-if ($saveNotify) { Write-Host $saveNotify }
+foreach ($line in $saveNotify) { Write-Host $line }
 Write-Host ($parts -join " ${dim}|$reset ")
 '@ | Out-File (Join-Path $hooksDir "statusline-monitor.ps1") -Encoding UTF8
 
 Write-Host "      statusline-monitor.ps1" -ForegroundColor Gray
+
+if ($InstallHooks) {
 
 # ---- save-context.ps1 ----
 @'
@@ -577,6 +707,17 @@ if (Test-Path $alertFile) {
     } catch { Remove-Item $alertFile -Force -ErrorAction SilentlyContinue }
 }
 
+$weekFile = Join-Path $claudeDir "pending-weekly-alert.json"
+if (Test-Path $weekFile) {
+    try {
+        $week = Get-Content $weekFile -Raw | ConvertFrom-Json
+        Remove-Item $weekFile -Force -ErrorAction SilentlyContinue
+
+        # No restart-scheduling question here: the weekly reset is days away.
+        $reasons += "Uso de tokens da janela semanal atingiu $($week.pctWeek)% (limite configurado: $($week.threshold)%). Antes de encerrar o turno, garanta que o CONTEXT.md na raiz esteja atualizado com o estado real desta sessao, preenchendo as secoes $sections sem placeholders. Depois informe o usuario que o uso esta proximo do limite semanal e que a janela so renova em $($week.resetStr), para que ele decida como distribuir o trabalho restante."
+    } catch { Remove-Item $weekFile -Force -ErrorAction SilentlyContinue }
+}
+
 if ($reasons.Count -gt 0) {
     @{ decision = "block"; reason = ($reasons -join " ") } | ConvertTo-Json -Compress | Write-Host
 }
@@ -586,7 +727,9 @@ exit 0
 
 Write-Host "      stop-hook.ps1" -ForegroundColor Gray
 
-# ---- post-worktree-sync.ps1 ----
+}   # end of full-install-only hook scripts
+
+# ---- post-worktree-sync.ps1 ---- (both modes)
 # Fires on PostToolUse for the native EnterWorktree tool. New worktrees under
 # .claude/worktrees/<name>/ get their own isolated project root with no
 # .claude/settings.json - so statusLine has nothing to run there and the
@@ -680,12 +823,17 @@ try {
 '@ | Out-File (Join-Path $hooksDir "post-worktree-sync.ps1") -Encoding UTF8
 
 Write-Host "      post-worktree-sync.ps1" -ForegroundColor Gray
-Write-Host "[OK] All hook scripts created" -ForegroundColor Green
+if ($InstallHooks) {
+    Write-Host "[OK] All hook scripts created" -ForegroundColor Green
+} else {
+    Write-Host "[OK] Status bar hooks created (monitor-only: no CONTEXT.md hooks)" -ForegroundColor Green
+}
 
+if ($InstallHooks) {
 # -----------------------------------------------------------------------
-# STEP 4: save-context slash command (local)
+# STEP 4: save-context slash command (local) - full install only
 # -----------------------------------------------------------------------
-Write-Host "[4/7] Installing /save-context slash command..." -ForegroundColor Yellow
+Write-Step "Installing /save-context slash command..."
 
 @'
 ---
@@ -717,7 +865,7 @@ saved_at: [timestamp ISO]
 # Context -- [nome do projeto]
 
 > Saved at: [timestamp ISO]
-> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | pre_compact]
+> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
 
 ## Git Log (last 15)
 [saída de git log --oneline -15, dentro de bloco de código]
@@ -762,22 +910,39 @@ Last updated: [timestamp ISO]
 
 Write-Host "[OK] .claude/commands/save-context.md created" -ForegroundColor Green
 
+}   # end of full-install-only slash command
+
 # -----------------------------------------------------------------------
 # STEP 5: Write .claude/settings.json
 # -----------------------------------------------------------------------
-Write-Host "[5/7] Writing .claude/settings.json..." -ForegroundColor Yellow
+Write-Step "Writing .claude/settings.json..."
 
 $statuslineHook   = Join-Path $hooksDir "statusline-monitor.ps1"
 $precompactHook   = Join-Path $hooksDir "pre-compact.ps1"
 $stopHook         = Join-Path $hooksDir "stop-hook.ps1"
 $worktreeSyncHook = Join-Path $hooksDir "post-worktree-sync.ps1"
 
+$worktreeSyncEntry = @(
+    [ordered]@{
+        matcher = "EnterWorktree"
+        hooks = @(
+            [ordered]@{
+                type    = "command"
+                command = "powershell -NoProfile -NonInteractive -File `"$worktreeSyncHook`""
+            }
+        )
+    }
+)
+
 $newSettings = [ordered]@{
     statusLine = [ordered]@{
         type    = "command"
         command = "powershell -NoProfile -NonInteractive -File `"$statuslineHook`""
     }
-    hooks = [ordered]@{
+    hooks = [ordered]@{ PostToolUse = $worktreeSyncEntry }
+}
+if ($InstallHooks) {
+    $newSettings.hooks = [ordered]@{
         PreCompact = @(
             [ordered]@{
                 hooks = @(
@@ -798,25 +963,42 @@ $newSettings = [ordered]@{
                 )
             }
         )
-        PostToolUse = @(
-            [ordered]@{
-                matcher = "EnterWorktree"
-                hooks = @(
-                    [ordered]@{
-                        type    = "command"
-                        command = "powershell -NoProfile -NonInteractive -File `"$worktreeSyncHook`""
-                    }
-                )
-            }
-        )
+        PostToolUse = $worktreeSyncEntry
     }
+}
+
+# Monitor-only over an existing settings.json: drop only the hook entries that
+# point at our context hooks (matched by our hooks dir, not just the basename, so
+# a third-party "my-stop-hook.ps1" survives). Anything else under "hooks" belongs
+# to the user; the worktree sync entry is re-added right after.
+function Remove-OurHookEntries($obj) {
+    if ($null -eq $obj.hooks) { return }
+    $ours = '[\\/]hooks[\\/](save-context|pre-compact|stop-hook|post-worktree-sync)\.ps1'
+    foreach ($ev in @($obj.hooks.PSObject.Properties.Name)) {
+        $groups = @()
+        foreach ($g in @($obj.hooks.$ev)) {
+            $kept = @($g.hooks | Where-Object { -not ($_.command -match $ours) })
+            if ($kept.Count -gt 0) { $g.hooks = $kept; $groups += $g }
+        }
+        if ($groups.Count -gt 0) { $obj.hooks.$ev = $groups } else { $obj.hooks.PSObject.Properties.Remove($ev) }
+    }
+    if (@($obj.hooks.PSObject.Properties).Count -eq 0) { $obj.PSObject.Properties.Remove("hooks") }
 }
 
 if (Test-Path $settings) {
     try {
         $existing = Get-Content $settings -Raw | ConvertFrom-Json
         $existing | Add-Member -MemberType NoteProperty -Name "statusLine" -Value $newSettings.statusLine -Force
-        $existing | Add-Member -MemberType NoteProperty -Name "hooks"      -Value $newSettings.hooks      -Force
+        if ($InstallHooks) {
+            $existing | Add-Member -MemberType NoteProperty -Name "hooks" -Value $newSettings.hooks -Force
+        } else {
+            Remove-OurHookEntries $existing
+            if ($null -eq $existing.hooks) {
+                $existing | Add-Member -MemberType NoteProperty -Name "hooks" -Value ([PSCustomObject]@{}) -Force
+            }
+            $postToolUse = @(@($existing.hooks.PostToolUse) + $worktreeSyncEntry | Where-Object { $null -ne $_ })
+            $existing.hooks | Add-Member -MemberType NoteProperty -Name "PostToolUse" -Value $postToolUse -Force
+        }
         $existing | ConvertTo-Json -Depth 10 | Out-File $settings -Encoding UTF8
         Write-Host "[OK] Merged into existing settings.json" -ForegroundColor Green
     } catch {
@@ -831,9 +1013,12 @@ if (Test-Path $settings) {
 # -----------------------------------------------------------------------
 # STEP 6: .gitignore
 # -----------------------------------------------------------------------
-Write-Host "[6/7] Updating .gitignore..." -ForegroundColor Yellow
+Write-Step "Updating .gitignore..."
 $gitignore = Join-Path $root ".gitignore"
-$entries   = @(".claude/context-saves.log", ".claude/threshold-state.json", ".claude/usage-log.json", ".claude/pending-5h-alert.json", ".claude/pending-context-save.json")
+$entries   = @(".claude/threshold-state.json", ".claude/usage-log.json")
+if ($InstallHooks) {
+    $entries += @(".claude/context-saves.log", ".claude/pending-5h-alert.json", ".claude/pending-context-save.json", ".claude/pending-weekly-alert.json")
+}
 if (Test-Path $gitignore) {
     $content = Get-Content $gitignore -Raw
     $toAdd   = $entries | Where-Object { $content -notlike "*$_*" }
@@ -855,7 +1040,8 @@ if (Test-Path $gitignore) {
 # automatically. Without a line in CLAUDE.md telling Claude to open it, the file
 # can be perfectly written and still never looked at. Always ask first: CLAUDE.md
 # is the user's file and appending to it uninvited is not ours to decide.
-Write-Host "[7/7] Checking CLAUDE.md pointer to CONTEXT.md..." -ForegroundColor Yellow
+if ($InstallHooks) {
+Write-Step "Checking CLAUDE.md pointer to CONTEXT.md..."
 
 $claudeMd    = Join-Path $root "CLAUDE.md"
 $pointerText = @"
@@ -897,6 +1083,7 @@ if ($hasPointer) {
         Write-Host "      - CONTEXT.md (raiz) - leia no inicio de uma nova sessao" -ForegroundColor Gray
     }
 }
+}   # end of CLAUDE.md pointer (full install only)
 
 # -----------------------------------------------------------------------
 # DONE
@@ -906,20 +1093,29 @@ Write-Host "====================================================" -ForegroundCol
 Write-Host "  DONE - Close and reopen Claude Code to apply     " -ForegroundColor Green
 Write-Host "====================================================" -ForegroundColor Green
 Write-Host ""
+Write-Host "Mode: $modeLabel"
 Write-Host "Created:"
 Write-Host "  .claude/settings.json"
+Write-Host "  .claude/monitor-config.json             <- display fields + save_on_* flags"
 Write-Host "  .claude/hooks/statusline-monitor.ps1   <- status bar"
-Write-Host "  .claude/hooks/stop-hook.ps1             <- makes Claude write CONTEXT.md / relays the 5h alert"
+Write-Host "  .claude/hooks/post-worktree-sync.ps1    <- copies monitor into new EnterWorktree worktrees"
+if ($InstallHooks) {
+Write-Host "  .claude/hooks/stop-hook.ps1             <- makes Claude write CONTEXT.md / relays the rate-limit alerts"
 Write-Host "  .claude/hooks/pre-compact.ps1           <- saves before compaction"
 Write-Host "  .claude/hooks/save-context.ps1          <- shared save logic"
-Write-Host "  .claude/hooks/post-worktree-sync.ps1    <- copies monitor into new EnterWorktree worktrees"
 Write-Host "  .claude/commands/save-context.md        <- /save-context slash command"
+}
 Write-Host ""
 Write-Host "Status bar format:"
 Write-Host "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 Write-Host ""
+if ($InstallHooks) {
 Write-Host "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
 Write-Host "            to rewrite CONTEXT.md with the real session state, not placeholders."
-Write-Host "5h rate-limit alert: default 96% (configurable via rate_limit_5h_threshold_pct in monitor-config.json)"
+Write-Host "Rate-limit alerts: 5h and weekly, default 96% (rate_limit_5h_threshold_pct /"
+Write-Host "                   rate_limit_weekly_threshold_pct in monitor-config.json)"
 Write-Host "Manual save: /save-context"
+} else {
+Write-Host "Monitor-only: no CONTEXT.md hooks. Re-run the installer and answer 'y' to add them."
+}
 Write-Host ""

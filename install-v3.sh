@@ -14,6 +14,16 @@ HOOKS_DIR="$CLAUDE_DIR/hooks"
 CMDS_DIR="$CLAUDE_DIR/commands"
 SETTINGS="$CLAUDE_DIR/settings.json"
 
+# Flags: --no-hooks (monitor-only, skips the prompt); NO_CLAUDE_MD_PROMPT=1 env var
+# skips the CLAUDE.md pointer prompt (unattended installs).
+NO_HOOKS=false
+for arg in "$@"; do
+    case "$arg" in
+        --no-hooks) NO_HOOKS=true ;;
+        *) echo "Unknown option: $arg"; echo "Usage: install-v3.sh [--no-hooks]"; exit 1 ;;
+    esac
+done
+
 echo ""
 echo "Claude Code Token Monitor v3 (Unix)"
 echo "===================================="
@@ -21,9 +31,46 @@ echo "Project: $ROOT"
 echo ""
 
 # -----------------------------------------------------------------------
+# STEP 0: Install mode - full (status bar + CONTEXT.md hooks) or monitor-only
+# -----------------------------------------------------------------------
+# Some projects only want the status bar. Without the hooks there is no
+# save-context.sh to spawn and no Stop hook to relay alerts, so the mode also
+# decides the save_on_* flags written to monitor-config.json below.
+INSTALL_HOOKS=true
+if [ "$NO_HOOKS" = true ]; then
+    INSTALL_HOOKS=false
+elif [ -t 0 ]; then
+    echo "The monitor can run as a status bar only, or also install the CONTEXT.md hooks"
+    echo "(auto-save at 70/85/95% context, PreCompact, Stop, /save-context, rate-limit alerts)."
+    printf "Install the CONTEXT.md hooks? [Y/n] "
+    read -r ANSWER || ANSWER=""    # Ctrl-D under set -e must not abort the install
+    case "$ANSWER" in
+        n|N|no|NO|nao|NAO) INSTALL_HOOKS=false ;;
+    esac
+    echo ""
+fi
+if [ "$INSTALL_HOOKS" = true ]; then
+    MODE_LABEL="full (status bar + CONTEXT.md hooks)"
+    TOTAL_STEPS=7
+else
+    MODE_LABEL="monitor-only (status bar)"
+    TOTAL_STEPS=5
+fi
+echo "Mode: $MODE_LABEL"
+echo ""
+
+STEP_NO=0
+step() { STEP_NO=$((STEP_NO + 1)); echo "[$STEP_NO/$TOTAL_STEPS] $1"; }
+
+# Files that only exist in a full install; a monitor-only install removes them.
+# post-worktree-sync.sh is NOT in this list: it copies the status bar into new
+# EnterWorktree worktrees, which a monitor-only install wants just as much.
+CONTEXT_HOOK_FILES=(save-context.sh pre-compact.sh stop-hook.sh)
+
+# -----------------------------------------------------------------------
 # STEP 1: Clean up previous install
 # -----------------------------------------------------------------------
-echo "[1/7] Cleaning up previous install..."
+step "Cleaning up previous install..."
 cleaned=false
 
 # v1 used a separate .claude-code/ directory
@@ -40,6 +87,24 @@ for old_hook in monitor.sh token-monitor.sh threshold-monitor.sh context-monitor
     fi
 done
 
+# Monitor-only: a previous full install leaves hooks that would now be orphaned
+if [ "$INSTALL_HOOKS" = false ]; then
+    for h in "${CONTEXT_HOOK_FILES[@]}"; do
+        if [ -f "$HOOKS_DIR/$h" ]; then
+            rm -f "$HOOKS_DIR/$h"
+            echo "      Removed context hook: $h"; cleaned=true
+        fi
+    done
+    if [ -f "$CMDS_DIR/save-context.md" ]; then
+        rm -f "$CMDS_DIR/save-context.md"
+        echo "      Removed /save-context slash command"; cleaned=true
+    fi
+    rmdir "$CMDS_DIR" 2>/dev/null || true
+    for m in pending-context-save.json pending-5h-alert.json pending-weekly-alert.json; do
+        [ -f "$CLAUDE_DIR/$m" ] && rm -f "$CLAUDE_DIR/$m" && cleaned=true
+    done
+fi
+
 # Reset threshold state so all thresholds fire fresh after reinstall
 if [ -f "$CLAUDE_DIR/threshold-state.json" ]; then
     rm -f "$CLAUDE_DIR/threshold-state.json"
@@ -52,8 +117,13 @@ echo "[OK] Cleanup done"
 # -----------------------------------------------------------------------
 # STEP 2: Create directories
 # -----------------------------------------------------------------------
-echo "[2/7] Creating .claude/hooks/ and .claude/commands/..."
-mkdir -p "$HOOKS_DIR" "$CMDS_DIR"
+if [ "$INSTALL_HOOKS" = true ]; then
+    step "Creating .claude/hooks/ and .claude/commands/..."
+    mkdir -p "$HOOKS_DIR" "$CMDS_DIR"
+else
+    step "Creating .claude/hooks/..."
+    mkdir -p "$HOOKS_DIR"
+fi
 echo "[OK] Directories ready"
 
 # -----------------------------------------------------------------------
@@ -62,8 +132,12 @@ echo "[OK] Directories ready"
 # without wiping the user's existing customizations)
 # -----------------------------------------------------------------------
 CFG_FILE_INSTALL="$CLAUDE_DIR/monitor-config.json"
+# The install mode owns the three save_on_* keys: they are rewritten on every
+# install so a monitor-only project never spawns hooks it does not have, and a
+# later full install turns the features back on. Every other key is the user's.
+SAVE_FLAG=$([ "$INSTALL_HOOKS" = true ] && echo true || echo false)
 if [ ! -f "$CFG_FILE_INSTALL" ]; then
-    cat > "$CFG_FILE_INSTALL" << 'CFG_EOF'
+    cat > "$CFG_FILE_INSTALL" << CFG_EOF
 {
   "show_repo":    true,
   "show_branch":  true,
@@ -73,21 +147,28 @@ if [ ! -f "$CFG_FILE_INSTALL" ]; then
   "show_week":    true,
   "show_cost":    true,
   "show_model":   true,
-  "save_on_5h_threshold":        true,
-  "rate_limit_5h_threshold_pct": 96
+  "save_on_context_threshold":       $SAVE_FLAG,
+  "save_on_5h_threshold":            $SAVE_FLAG,
+  "rate_limit_5h_threshold_pct":     96,
+  "save_on_weekly_threshold":        $SAVE_FLAG,
+  "rate_limit_weekly_threshold_pct": 96
 }
 CFG_EOF
     echo "[OK] .claude/monitor-config.json created with defaults"
 elif command -v python3 &>/dev/null; then
-    python3 - "$CFG_FILE_INSTALL" <<'PY'
+    python3 - "$CFG_FILE_INSTALL" "$SAVE_FLAG" <<'PY'
 import json, sys
 path = sys.argv[1]
+mode_flag = (sys.argv[2] == "true")
 defaults = {
     "show_repo": True, "show_branch": True, "show_context": True,
     "show_5h": True, "show_reset": True, "show_week": True,
     "show_cost": True, "show_model": True,
-    "save_on_5h_threshold": True, "rate_limit_5h_threshold_pct": 96,
+    "save_on_context_threshold": mode_flag,
+    "save_on_5h_threshold": mode_flag, "rate_limit_5h_threshold_pct": 96,
+    "save_on_weekly_threshold": mode_flag, "rate_limit_weekly_threshold_pct": 96,
 }
+mode_keys = ["save_on_context_threshold", "save_on_5h_threshold", "save_on_weekly_threshold"]
 try:
     with open(path) as f:
         cfg = json.load(f)
@@ -95,12 +176,18 @@ except Exception:
     print("[WARN] .claude/monitor-config.json exists but could not be parsed - left untouched")
     sys.exit(0)
 missing = [k for k in defaults if k not in cfg]
-if missing:
-    for k in missing:
-        cfg[k] = defaults[k]
+for k in missing:
+    cfg[k] = defaults[k]
+flipped = [k for k in mode_keys if bool(cfg.get(k)) != mode_flag]
+for k in flipped:
+    cfg[k] = mode_flag
+if missing or flipped:
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
-    print(f"[OK] .claude/monitor-config.json updated with new fields: {', '.join(missing)}")
+    if missing:
+        print(f"[OK] .claude/monitor-config.json updated with new fields: {', '.join(missing)}")
+    if flipped:
+        print(f"[OK] .claude/monitor-config.json set {', '.join(flipped)} = {str(mode_flag).lower()} for this install mode")
 else:
     print("[OK] .claude/monitor-config.json kept (already up to date)")
 PY
@@ -111,7 +198,7 @@ fi
 # -----------------------------------------------------------------------
 # STEP 3: Hook scripts
 # -----------------------------------------------------------------------
-echo "[3/7] Writing hook scripts..."
+step "Writing hook scripts..."
 
 # ---- statusline-monitor.sh ----
 cat > "$HOOKS_DIR/statusline-monitor.sh" << 'HOOK_EOF'
@@ -168,12 +255,21 @@ project_dir = ws.get("project_dir", ws.get("current_dir", d.get("cwd", "")))
 pct_5h   = int(fh.get("used_percentage", 0))
 pct_week = int(sd.get("used_percentage", 0))
 resets_at = int(fh.get("resets_at", 0))
+resets_at_wk = int(sd.get("resets_at", 0))
 
 reset_str = "?"
 if resets_at:
     try:
         dt = datetime.datetime.fromtimestamp(resets_at, tz=datetime.timezone.utc).astimezone()
         reset_str = dt.strftime("%H:%M")
+    except Exception:
+        pass
+# Weekly reset is days away, so it carries the date too
+reset_str_wk = "?"
+if resets_at_wk:
+    try:
+        dt = datetime.datetime.fromtimestamp(resets_at_wk, tz=datetime.timezone.utc).astimezone()
+        reset_str_wk = dt.strftime("%d/%m %H:%M")
     except Exception:
         pass
 
@@ -202,7 +298,10 @@ print(f"MODEL={shlex.quote(model)}")
 print(f"PROJECT_DIR={shlex.quote(project_dir)}")
 print(f"PCT_5H={pct_5h}")
 print(f"PCT_WEEK={pct_week}")
+print(f"RESETS_AT={resets_at}")
 print(f"RESET_STR={shlex.quote(reset_str)}")
+print(f"RESETS_AT_WK={resets_at_wk}")
+print(f"RESET_STR_WK={shlex.quote(reset_str_wk)}")
 print(f"TOK_STR={shlex.quote(tok_str)}")
 PY
     )"
@@ -223,6 +322,9 @@ elif command -v jq &>/dev/null; then
     PCT_WEEK=$(echo "$raw" | jq -r '.rate_limits.seven_day.used_percentage // 0')
     RESETS_AT=$(echo "$raw" | jq -r '.rate_limits.five_hour.resets_at // 0')
     RESET_STR=$(date -d "@$RESETS_AT" +"%H:%M" 2>/dev/null || date -r "$RESETS_AT" +"%H:%M" 2>/dev/null || echo "?")
+    RESETS_AT_WK=$(echo "$raw" | jq -r '.rate_limits.seven_day.resets_at // 0')
+    # Weekly reset is days away, so it carries the date too
+    RESET_STR_WK=$(date -d "@$RESETS_AT_WK" +"%d/%m %H:%M" 2>/dev/null || date -r "$RESETS_AT_WK" +"%d/%m %H:%M" 2>/dev/null || echo "?")
     if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
         TOK_STR="${TOKENS_USED}/${BUDGET}"
     else
@@ -239,36 +341,39 @@ CLAUDE_DIR="$PROJECT_DIR/.claude"
 STATE_FILE="$CLAUDE_DIR/threshold-state.json"
 CFG_FILE="$CLAUDE_DIR/monitor-config.json"
 HOOKS_DIR_LOCAL="$CLAUDE_DIR/hooks"
-t70=false; t85=false; t95=false; last_pct=0; t5h=false; last_5h_resets_at=0
+t70=false; t85=false; t95=false; last_pct=0; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
 if [ -f "$STATE_FILE" ] && command -v python3 &>/dev/null; then
-    read -r t70 t85 t95 last_pct t5h last_5h_resets_at <<< "$(python3 - "$STATE_FILE" <<'PY'
+    read -r t70 t85 t95 last_pct t5h last_5h_resets_at tweek last_week_resets_at <<< "$(python3 - "$STATE_FILE" <<'PY'
 import sys, json
 try:
     with open(sys.argv[1]) as f: s = json.load(f)
     print(str(s.get("t70","false")).lower(), str(s.get("t85","false")).lower(),
           str(s.get("t95","false")).lower(), int(s.get("lastPct",0)),
-          str(s.get("t5h","false")).lower(), int(s.get("last5hResetsAt",0)))
+          str(s.get("t5h","false")).lower(), int(s.get("last5hResetsAt",0)),
+          str(s.get("tWeek","false")).lower(), int(s.get("lastWeekResetsAt",0)))
 except Exception:
-    print("false false false 0 false 0")
+    print("false false false 0 false 0 false 0")
 PY
     )"
 fi
 
-# Display toggles + 5h rate-limit alert flags from monitor-config.json (default: all on, 96%)
-save_on_5h=true; threshold_5h=96
+# Display toggles + save_on_* feature flags from monitor-config.json (default: all on, 96%)
+save_on_ctx=true; save_on_5h=true; threshold_5h=96; save_on_week=true; threshold_week=96
 show_repo=true; show_branch=true; show_context=true; show_5h=true
 show_reset=true; show_week=true; show_cost=true; show_model=true
 if [ -f "$CFG_FILE" ] && command -v python3 &>/dev/null; then
-    read -r save_on_5h threshold_5h show_repo show_branch show_context show_5h show_reset show_week show_cost show_model <<< "$(python3 - "$CFG_FILE" <<'PY'
+    read -r save_on_ctx save_on_5h threshold_5h save_on_week threshold_week show_repo show_branch show_context show_5h show_reset show_week show_cost show_model <<< "$(python3 - "$CFG_FILE" <<'PY'
 import sys, json
 try:
     with open(sys.argv[1]) as f: c = json.load(f)
     def b(k): return str(c.get(k, True)).lower()
-    print(str(c.get("save_on_5h_threshold", True)).lower(), int(c.get("rate_limit_5h_threshold_pct", 96)),
+    print(b("save_on_context_threshold"),
+          b("save_on_5h_threshold"), int(c.get("rate_limit_5h_threshold_pct", 96)),
+          b("save_on_weekly_threshold"), int(c.get("rate_limit_weekly_threshold_pct", 96)),
           b("show_repo"), b("show_branch"), b("show_context"), b("show_5h"),
           b("show_reset"), b("show_week"), b("show_cost"), b("show_model"))
 except Exception:
-    print("true 96 true true true true true true true true")
+    print("true true 96 true 96 true true true true true true true true")
 PY
     )"
 fi
@@ -295,6 +400,26 @@ if [ "$save_on_5h" = "true" ] && [ "${PCT_5H:-0}" -ge "$threshold_5h" ] 2>/dev/n
     TRIGGER_5H=true
 fi
 
+# Weekly rate-limit threshold: same re-arm rule as 5h, keyed off seven_day.resets_at.
+if [ "${RESETS_AT_WK:-0}" -gt 0 ] 2>/dev/null && [ "$last_week_resets_at" -gt 0 ] 2>/dev/null && [ "$RESETS_AT_WK" != "$last_week_resets_at" ]; then
+    tweek=false
+fi
+[ "${RESETS_AT_WK:-0}" -gt 0 ] 2>/dev/null && last_week_resets_at="$RESETS_AT_WK"
+
+TRIGGER_WEEK=false
+if [ "$save_on_week" = "true" ] && [ "${PCT_WEEK:-0}" -ge "$threshold_week" ] 2>/dev/null && [ "$tweek" = "false" ]; then
+    tweek=true
+    TRIGGER_WEEK=true
+fi
+
+# save_on_context_threshold=false (monitor-only install): the 70/85/95 state is
+# still tracked, but nothing is spawned and no marker is dropped. Same when
+# save-context.sh itself is absent, whatever a hand-edited config says.
+[ "$save_on_ctx" = "true" ] || TRIGGER=""
+if [ ! -x "$HOOKS_DIR_LOCAL/save-context.sh" ]; then
+    TRIGGER=""; TRIGGER_5H=false; TRIGGER_WEEK=false
+fi
+
 if command -v python3 &>/dev/null; then
     python3 -c "
 import json, os
@@ -305,6 +430,8 @@ s = {
     'lastPct': $PCT,
     't5h': $( [ "$t5h" = "true" ] && echo 'True' || echo 'False' ),
     'last5hResetsAt': $last_5h_resets_at,
+    'tWeek': $( [ "$tweek" = "true" ] && echo 'True' || echo 'False' ),
+    'lastWeekResetsAt': $last_week_resets_at,
 }
 os.makedirs('$CLAUDE_DIR', exist_ok=True)
 with open('$STATE_FILE','w') as f: json.dump(s, f)
@@ -358,6 +485,17 @@ if [ "$TRIGGER_5H" = "true" ]; then
 import json
 a = {'pct5h': $PCT_5H, 'threshold': $threshold_5h, 'resetsAt': ${RESETS_AT:-0}, 'resetStr': '$RESET_STR'}
 with open('$CLAUDE_DIR/pending-5h-alert.json', 'w') as f: json.dump(a, f)
+" 2>/dev/null || true
+    fi
+fi
+
+if [ "$TRIGGER_WEEK" = "true" ]; then
+    "$HOOKS_DIR_LOCAL/save-context.sh" "threshold_weekly_ratelimit" "$PROJECT_DIR" &
+    if command -v python3 &>/dev/null; then
+        python3 -c "
+import json
+a = {'pctWeek': $PCT_WEEK, 'threshold': $threshold_week, 'resetsAt': ${RESETS_AT_WK:-0}, 'resetStr': '$RESET_STR_WK'}
+with open('$CLAUDE_DIR/pending-weekly-alert.json', 'w') as f: json.dump(a, f)
 " 2>/dev/null || true
     fi
 fi
@@ -429,6 +567,8 @@ echo -e "$out"
 HOOK_EOF
 chmod +x "$HOOKS_DIR/statusline-monitor.sh"
 echo "      statusline-monitor.sh"
+
+if [ "$INSTALL_HOOKS" = true ]; then
 
 # ---- save-context.sh ----
 cat > "$HOOKS_DIR/save-context.sh" << 'HOOK_EOF'
@@ -671,12 +811,13 @@ SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 CLAUDE_DIR="$(dirname "$SELF_DIR")"
 CTX_FILE="$CLAUDE_DIR/pending-context-save.json"
 ALERT_FILE="$CLAUDE_DIR/pending-5h-alert.json"
+WEEK_FILE="$CLAUDE_DIR/pending-weekly-alert.json"
 
-if { [ -f "$CTX_FILE" ] || [ -f "$ALERT_FILE" ]; } && command -v python3 &>/dev/null; then
-    python3 - "$CTX_FILE" "$ALERT_FILE" <<'PY'
+if { [ -f "$CTX_FILE" ] || [ -f "$ALERT_FILE" ] || [ -f "$WEEK_FILE" ]; } && command -v python3 &>/dev/null; then
+    python3 - "$CTX_FILE" "$ALERT_FILE" "$WEEK_FILE" <<'PY'
 import json, sys, os
 
-ctx_file, alert_file = sys.argv[1], sys.argv[2]
+ctx_file, alert_file, week_file = sys.argv[1], sys.argv[2], sys.argv[3]
 reasons = []
 
 # Reason strings stay unaccented on purpose: they cross a JSON/stdout boundary
@@ -718,6 +859,22 @@ try:
 except Exception:
     pass
 
+# No restart-scheduling question here: the weekly reset is days away.
+try:
+    with open(week_file) as f:
+        w = json.load(f)
+    os.remove(week_file)
+    reasons.append(
+        f"Uso de tokens da janela semanal atingiu {w.get('pctWeek')}% "
+        f"(limite configurado: {w.get('threshold')}%). Antes de encerrar o turno, "
+        "garanta que o CONTEXT.md na raiz esteja atualizado com o estado real desta "
+        f"sessao, preenchendo as secoes {sections} sem placeholders. Depois informe "
+        "o usuario que o uso esta proximo do limite semanal e que a janela so renova "
+        f"em {w.get('resetStr')}, para que ele decida como distribuir o trabalho restante."
+    )
+except Exception:
+    pass
+
 if reasons:
     print(json.dumps({"decision": "block", "reason": " ".join(reasons)}))
 PY
@@ -728,7 +885,9 @@ HOOK_EOF
 chmod +x "$HOOKS_DIR/stop-hook.sh"
 echo "      stop-hook.sh"
 
-# ---- post-worktree-sync.sh ----
+fi   # end of full-install-only hook scripts
+
+# ---- post-worktree-sync.sh ---- (both modes)
 # Fires on PostToolUse for the native EnterWorktree tool. New worktrees under
 # .claude/worktrees/<name>/ get their own isolated project root with no
 # .claude/settings.json - so statusLine has nothing to run there and the
@@ -810,12 +969,17 @@ fi
 HOOK_EOF
 chmod +x "$HOOKS_DIR/post-worktree-sync.sh"
 echo "      post-worktree-sync.sh"
-echo "[OK] All hook scripts created"
+if [ "$INSTALL_HOOKS" = true ]; then
+    echo "[OK] All hook scripts created"
+else
+    echo "[OK] Status bar hooks created (monitor-only: no CONTEXT.md hooks)"
+fi
 
+if [ "$INSTALL_HOOKS" = true ]; then
 # -----------------------------------------------------------------------
-# STEP 4: save-context slash command (local)
+# STEP 4: save-context slash command (local) - full install only
 # -----------------------------------------------------------------------
-echo "[4/7] Installing /save-context slash command..."
+step "Installing /save-context slash command..."
 
 cat > "$CMDS_DIR/save-context.md" << 'CMD_EOF'
 ---
@@ -847,7 +1011,7 @@ saved_at: [timestamp ISO]
 # Context -- [nome do projeto]
 
 > Saved at: [timestamp ISO]
-> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | pre_compact]
+> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
 
 ## Git Log (last 15)
 [saída de git log --oneline -15, dentro de bloco de código]
@@ -892,33 +1056,76 @@ CMD_EOF
 
 echo "[OK] .claude/commands/save-context.md created"
 
+fi   # end of full-install-only slash command
+
 # -----------------------------------------------------------------------
 # STEP 5: Write .claude/settings.json
 # -----------------------------------------------------------------------
-echo "[5/7] Writing .claude/settings.json..."
-
-NEW_STATUSLINE='"statusLine":{"type":"command","command":"bash '"$HOOKS_DIR"'/statusline-monitor.sh"}'
-NEW_PRECOMPACT='"PreCompact":[{"hooks":[{"type":"command","command":"bash '"$HOOKS_DIR"'/pre-compact.sh"}]}]'
-NEW_STOP='"Stop":[{"hooks":[{"type":"command","command":"bash '"$HOOKS_DIR"'/stop-hook.sh"}]}]'
+step "Writing .claude/settings.json..."
 
 if [ -f "$SETTINGS" ] && command -v python3 &>/dev/null; then
-    python3 - "$SETTINGS" <<PY
-import json, sys
+    python3 - "$SETTINGS" "$INSTALL_HOOKS" <<PY
+import json, sys, re
 
 with open(sys.argv[1]) as f:
     s = json.load(f)
+install_hooks = (sys.argv[2] == "true")
 
 s["statusLine"] = {"type": "command", "command": "bash $HOOKS_DIR/statusline-monitor.sh"}
-s.setdefault("hooks", {})
-s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command": "bash $HOOKS_DIR/pre-compact.sh"}]}]
-s["hooks"]["Stop"]       = [{"hooks": [{"type": "command", "command": "bash $HOOKS_DIR/stop-hook.sh"}]}]
-s["hooks"]["PostToolUse"] = [{"matcher": "EnterWorktree", "hooks": [{"type": "command", "command": "bash $HOOKS_DIR/post-worktree-sync.sh"}]}]
+if install_hooks:
+    s.setdefault("hooks", {})
+    s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command": "bash $HOOKS_DIR/pre-compact.sh"}]}]
+    s["hooks"]["Stop"]       = [{"hooks": [{"type": "command", "command": "bash $HOOKS_DIR/stop-hook.sh"}]}]
+    s["hooks"]["PostToolUse"] = [{"matcher": "EnterWorktree", "hooks": [{"type": "command", "command": "bash $HOOKS_DIR/post-worktree-sync.sh"}]}]
+else:
+    # Monitor-only over an existing settings.json: drop only the entries that point
+    # at our context hooks (matched by our hooks dir, not just the basename).
+    # Anything else under "hooks" belongs to the user; the worktree sync is re-added.
+    ours = re.compile(r"/hooks/(save-context|pre-compact|stop-hook|post-worktree-sync)\.sh")
+    hooks = s.get("hooks") or {}
+    for ev in list(hooks):
+        groups = []
+        for g in hooks[ev] or []:
+            kept = [h for h in (g.get("hooks") or []) if not ours.search(h.get("command", ""))]
+            if kept:
+                g["hooks"] = kept
+                groups.append(g)
+        if groups:
+            hooks[ev] = groups
+        else:
+            del hooks[ev]
+    hooks.setdefault("PostToolUse", []).append(
+        {"matcher": "EnterWorktree", "hooks": [{"type": "command", "command": "bash $HOOKS_DIR/post-worktree-sync.sh"}]})
+    s["hooks"] = hooks
 
 with open(sys.argv[1], "w") as f:
     json.dump(s, f, indent=2)
 
 print("[OK] Merged into existing settings.json")
 PY
+elif [ "$INSTALL_HOOKS" = false ]; then
+    cat > "$SETTINGS" << JSON_EOF
+{
+  "statusLine": {
+    "type": "command",
+    "command": "bash $HOOKS_DIR/statusline-monitor.sh"
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "EnterWorktree",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOOKS_DIR/post-worktree-sync.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+JSON_EOF
+    echo "[OK] Created settings.json"
 else
     cat > "$SETTINGS" << JSON_EOF
 {
@@ -967,9 +1174,12 @@ fi
 # -----------------------------------------------------------------------
 # STEP 6: .gitignore
 # -----------------------------------------------------------------------
-echo "[6/7] Updating .gitignore..."
+step "Updating .gitignore..."
 GITIGNORE="$ROOT/.gitignore"
-ENTRIES=(".claude/context-saves.log" ".claude/threshold-state.json" ".claude/usage-log.json" ".claude/pending-5h-alert.json" ".claude/pending-context-save.json")
+ENTRIES=(".claude/threshold-state.json" ".claude/usage-log.json")
+if [ "$INSTALL_HOOKS" = true ]; then
+    ENTRIES+=(".claude/context-saves.log" ".claude/pending-5h-alert.json" ".claude/pending-context-save.json" ".claude/pending-weekly-alert.json")
+fi
 if [ -f "$GITIGNORE" ]; then
     ADDED=0
     for entry in "${ENTRIES[@]}"; do
@@ -994,7 +1204,8 @@ fi
 # automatically. Without a line in CLAUDE.md telling Claude to open it, the file
 # can be perfectly written and still never looked at. Always ask first: CLAUDE.md
 # is the user's file and appending to it uninvited is not ours to decide.
-echo "[7/7] Checking CLAUDE.md pointer to CONTEXT.md..."
+if [ "$INSTALL_HOOKS" = true ]; then
+step "Checking CLAUDE.md pointer to CONTEXT.md..."
 
 CLAUDE_MD="$ROOT/CLAUDE.md"
 
@@ -1013,7 +1224,7 @@ else
     echo "      Nothing reads CONTEXT.md automatically - Claude Code only opens it"
     echo "      if CLAUDE.md tells it to."
     printf "      May I %s? [y/N] " "$WHERE"
-    read -r ANSWER
+    read -r ANSWER || ANSWER=""
     case "$ANSWER" in
         y|Y|yes|YES|s|S|sim|SIM)
             cat >> "$CLAUDE_MD" << 'CLAUDEMD_EOF'
@@ -1032,6 +1243,7 @@ CLAUDEMD_EOF
             ;;
     esac
 fi
+fi   # end of CLAUDE.md pointer (full install only)
 
 # -----------------------------------------------------------------------
 # DONE
@@ -1041,22 +1253,31 @@ echo "===================================================="
 echo "  DONE - Close and reopen Claude Code to apply     "
 echo "===================================================="
 echo ""
+echo "Mode: $MODE_LABEL"
 echo "Created:"
 echo "  .claude/settings.json"
+echo "  .claude/monitor-config.json            <- display fields + save_on_* flags"
 echo "  .claude/hooks/statusline-monitor.sh   <- status bar"
-echo "  .claude/hooks/stop-hook.sh             <- makes Claude write CONTEXT.md / relays the 5h alert"
+echo "  .claude/hooks/post-worktree-sync.sh    <- copies monitor into new EnterWorktree worktrees"
+if [ "$INSTALL_HOOKS" = true ]; then
+echo "  .claude/hooks/stop-hook.sh             <- makes Claude write CONTEXT.md / relays the rate-limit alerts"
 echo "  .claude/hooks/pre-compact.sh           <- saves before compaction"
 echo "  .claude/hooks/save-context.sh          <- shared save logic"
-echo "  .claude/hooks/post-worktree-sync.sh    <- copies monitor into new EnterWorktree worktrees"
 echo "  .claude/commands/save-context.md       <- /save-context slash command"
+fi
 echo ""
 echo "Status bar format:"
 echo "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 echo ""
+if [ "$INSTALL_HOOKS" = true ]; then
 echo "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
 echo "            to rewrite CONTEXT.md with the real session state, not placeholders."
-echo "5h rate-limit alert: default 96% (configurable via rate_limit_5h_threshold_pct in monitor-config.json)"
+echo "Rate-limit alerts: 5h and weekly, default 96% (rate_limit_5h_threshold_pct /"
+echo "                   rate_limit_weekly_threshold_pct in monitor-config.json)"
 echo "Manual save: /save-context"
+else
+echo "Monitor-only: no CONTEXT.md hooks. Re-run the installer and answer 'y' to add them."
+fi
 echo ""
 echo "Requirements: bash, git, jq or python3"
 echo ""

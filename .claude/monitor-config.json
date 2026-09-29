@@ -7,6 +7,9 @@
   "show_week":    true,
   "show_cost":    false,
   "show_model":   true,
-  "save_on_5h_threshold":        true,
-  "rate_limit_5h_threshold_pct": 96
+  "save_on_context_threshold":       true,
+  "save_on_5h_threshold":            true,
+  "rate_limit_5h_threshold_pct":     96,
+  "save_on_weekly_threshold":        true,
+  "rate_limit_weekly_threshold_pct": 96
 }

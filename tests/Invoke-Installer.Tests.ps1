@@ -13,11 +13,11 @@ BeforeAll {
 
     # Helper: run the installer in a target directory and return exit code
     function Invoke-Installer {
-        param([string]$TargetDir)
+        param([string]$TargetDir, [string]$ExtraArgs = "")
 
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName               = "powershell.exe"
-        $psi.Arguments              = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Script:Installer`""
+        $psi.Arguments              = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$Script:Installer`" $ExtraArgs"
         $psi.WorkingDirectory       = $TargetDir
         $psi.UseShellExecute        = $false
         $psi.RedirectStandardOutput = $true
@@ -41,7 +41,7 @@ BeforeAll {
 }
 
 AfterAll {
-    foreach ($dir in @($Script:TmpClean, $Script:TmpReinstall)) {
+    foreach ($dir in @($Script:TmpClean, $Script:TmpReinstall, $Script:TmpNoHooks, $Script:TmpDowngrade)) {
         if ($dir -and (Test-Path $dir)) {
             Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -122,6 +122,167 @@ Describe "install-v3.ps1 - .gitignore" {
     It ".gitignore contains context-saves.log entry" {
         $content = Get-Content (Join-Path $Script:TmpClean ".gitignore") -Raw
         $content | Should -Match 'context-saves\.log'
+    }
+
+    It ".gitignore contains the weekly alert marker" {
+        $content = Get-Content (Join-Path $Script:TmpClean ".gitignore") -Raw
+        $content | Should -Match 'pending-weekly-alert\.json'
+    }
+}
+
+Describe "install-v3.ps1 - monitor-config.json" {
+
+    BeforeAll {
+        $Script:CleanCfg = Get-Content (Join-Path $Script:TmpClean ".claude\monitor-config.json") -Raw | ConvertFrom-Json
+    }
+
+    It "enables the context-threshold save by default" {
+        $Script:CleanCfg.save_on_context_threshold | Should -BeTrue
+    }
+
+    It "enables the weekly alert by default at 96%" {
+        $Script:CleanCfg.save_on_weekly_threshold        | Should -BeTrue
+        $Script:CleanCfg.rate_limit_weekly_threshold_pct | Should -Be 96
+    }
+}
+
+Describe "install-v3.ps1 - generated hooks match the repo hooks" {
+    # The installer is the source of truth and .claude/hooks/ is what runs here; the
+    # two drift silently unless something compares them.
+
+    It "<File> is identical" -ForEach @(
+        @{ File = "hooks\statusline-monitor.ps1" }
+        @{ File = "hooks\save-context.ps1" }
+        @{ File = "hooks\pre-compact.ps1" }
+        @{ File = "hooks\stop-hook.ps1" }
+        @{ File = "hooks\post-worktree-sync.ps1" }
+        @{ File = "commands\save-context.md" }
+    ) {
+        $gen  = Get-Content (Join-Path $Script:TmpClean ".claude\$File") -Raw -Encoding UTF8
+        $repo = Get-Content (Join-Path $ProjectRoot ".claude\$File") -Raw -Encoding UTF8
+        ($gen -replace "`r`n", "`n").Trim() | Should -Be (($repo -replace "`r`n", "`n").Trim())
+    }
+}
+
+Describe "install-v3.ps1 - monitor-only install (-NoHooks)" {
+    # Status bar only: no CONTEXT.md machinery, so nothing that would spawn a
+    # save-context.ps1 that does not exist.
+
+    BeforeAll {
+        $Script:TmpNoHooks = Join-Path ([System.IO.Path]::GetTempPath()) "pester-installer-nohooks-$(Get-Random)"
+        New-Item -ItemType Directory -Path $Script:TmpNoHooks -Force | Out-Null
+        "# existing" | Out-File (Join-Path $Script:TmpNoHooks ".gitignore") -Encoding UTF8
+        Invoke-Installer -TargetDir $Script:TmpNoHooks -ExtraArgs "-NoHooks" | Out-Null
+    }
+
+    It "still installs statusline-monitor.ps1" {
+        Join-Path $Script:TmpNoHooks ".claude\hooks\statusline-monitor.ps1" | Should -Exist
+    }
+
+    It "does not install the context hooks" {
+        foreach ($h in @("save-context.ps1", "pre-compact.ps1", "stop-hook.ps1")) {
+            Join-Path $Script:TmpNoHooks ".claude\hooks\$h" | Should -Not -Exist
+        }
+    }
+
+    It "keeps post-worktree-sync.ps1 (it carries the status bar into worktrees)" {
+        Join-Path $Script:TmpNoHooks ".claude\hooks\post-worktree-sync.ps1" | Should -Exist
+    }
+
+    It "does not install the /save-context slash command" {
+        Join-Path $Script:TmpNoHooks ".claude\commands\save-context.md" | Should -Not -Exist
+    }
+
+    It "writes settings.json with statusLine and only the worktree-sync hook" {
+        $s = Get-Content (Join-Path $Script:TmpNoHooks ".claude\settings.json") -Raw | ConvertFrom-Json
+        $s.statusLine.type | Should -Be "command"
+        @($s.hooks.PSObject.Properties.Name) | Should -Be @("PostToolUse")
+        ($s | ConvertTo-Json -Depth 10) | Should -Match 'post-worktree-sync\.ps1'
+        ($s | ConvertTo-Json -Depth 10) | Should -Not -Match 'stop-hook\.ps1'
+    }
+
+    It "turns every save_on_* flag off in monitor-config.json" {
+        $c = Get-Content (Join-Path $Script:TmpNoHooks ".claude\monitor-config.json") -Raw | ConvertFrom-Json
+        $c.save_on_context_threshold | Should -BeFalse
+        $c.save_on_5h_threshold      | Should -BeFalse
+        $c.save_on_weekly_threshold  | Should -BeFalse
+    }
+
+    It "keeps the display flags on" {
+        $c = Get-Content (Join-Path $Script:TmpNoHooks ".claude\monitor-config.json") -Raw | ConvertFrom-Json
+        $c.show_context | Should -BeTrue
+        $c.show_week    | Should -BeTrue
+    }
+
+    It "does not add the marker files to .gitignore" {
+        $content = Get-Content (Join-Path $Script:TmpNoHooks ".gitignore") -Raw
+        $content | Should -Match 'threshold-state\.json'
+        $content | Should -Not -Match 'pending-'
+        $content | Should -Not -Match 'context-saves\.log'
+    }
+}
+
+Describe "install-v3.ps1 - switching a full install to monitor-only" {
+
+    BeforeAll {
+        $Script:TmpDowngrade = Join-Path ([System.IO.Path]::GetTempPath()) "pester-installer-downgrade-$(Get-Random)"
+        New-Item -ItemType Directory -Path $Script:TmpDowngrade -Force | Out-Null
+        Invoke-Installer -TargetDir $Script:TmpDowngrade | Out-Null
+
+        # A hook that is not ours must survive the switch
+        $settingsPath = Join-Path $Script:TmpDowngrade ".claude\settings.json"
+        $s = Get-Content $settingsPath -Raw | ConvertFrom-Json
+        $foreign = [ordered]@{ hooks = @([ordered]@{ type = "command"; command = "echo third-party" }) }
+        $s.hooks.Stop = @($s.hooks.Stop) + @($foreign)
+        $s | ConvertTo-Json -Depth 10 | Out-File $settingsPath -Encoding UTF8
+
+        # And a user display preference must survive too
+        $cfgPath = Join-Path $Script:TmpDowngrade ".claude\monitor-config.json"
+        $c = Get-Content $cfgPath -Raw | ConvertFrom-Json
+        $c.show_cost = $false
+        $c | ConvertTo-Json | Out-File $cfgPath -Encoding UTF8
+
+        Invoke-Installer -TargetDir $Script:TmpDowngrade -ExtraArgs "-NoHooks" | Out-Null
+        $Script:DownSettings = Get-Content $settingsPath -Raw | ConvertFrom-Json
+        $Script:DownCfg      = Get-Content $cfgPath -Raw | ConvertFrom-Json
+    }
+
+    It "removes the context hook files" {
+        foreach ($h in @("save-context.ps1", "pre-compact.ps1", "stop-hook.ps1")) {
+            Join-Path $Script:TmpDowngrade ".claude\hooks\$h" | Should -Not -Exist
+        }
+        Join-Path $Script:TmpDowngrade ".claude\commands\save-context.md" | Should -Not -Exist
+        Join-Path $Script:TmpDowngrade ".claude\hooks\post-worktree-sync.ps1" | Should -Exist
+    }
+
+    It "drops our context hook entries from settings.json but keeps the worktree sync" {
+        ($Script:DownSettings.hooks.PSObject.Properties.Name) | Should -Not -Contain "PreCompact"
+        ($Script:DownSettings.hooks.PSObject.Properties.Name) | Should -Contain "PostToolUse"
+        $json = $Script:DownSettings | ConvertTo-Json -Depth 10
+        $json | Should -Not -Match 'stop-hook\.ps1'
+        $json | Should -Not -Match 'pre-compact\.ps1'
+        $json | Should -Match 'post-worktree-sync\.ps1'
+    }
+
+    It "keeps third-party hook entries" {
+        ($Script:DownSettings | ConvertTo-Json -Depth 10) | Should -Match 'third-party'
+    }
+
+    It "turns save_on_* off but keeps the user's display choices" {
+        $Script:DownCfg.save_on_context_threshold | Should -BeFalse
+        $Script:DownCfg.save_on_5h_threshold      | Should -BeFalse
+        $Script:DownCfg.save_on_weekly_threshold  | Should -BeFalse
+        $Script:DownCfg.show_cost                 | Should -BeFalse
+    }
+
+    It "a later full install turns save_on_* back on" {
+        Invoke-Installer -TargetDir $Script:TmpDowngrade | Out-Null
+        $c = Get-Content (Join-Path $Script:TmpDowngrade ".claude\monitor-config.json") -Raw | ConvertFrom-Json
+        $c.save_on_context_threshold | Should -BeTrue
+        $c.save_on_5h_threshold      | Should -BeTrue
+        $c.save_on_weekly_threshold  | Should -BeTrue
+        $c.show_cost                 | Should -BeFalse
+        Join-Path $Script:TmpDowngrade ".claude\hooks\stop-hook.ps1" | Should -Exist
     }
 }
 

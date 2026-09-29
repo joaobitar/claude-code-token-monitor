@@ -30,10 +30,16 @@ $model = if ($json.model.display_name) { $json.model.display_name } else { "Clau
 $pct5h      = if ($null -ne $json.rate_limits.five_hour.used_percentage) { [int]$json.rate_limits.five_hour.used_percentage } else { 0 }
 $pctWeek    = if ($null -ne $json.rate_limits.seven_day.used_percentage) { [int]$json.rate_limits.seven_day.used_percentage } else { 0 }
 $resetsAt   = if ($null -ne $json.rate_limits.five_hour.resets_at)       { [long]$json.rate_limits.five_hour.resets_at }       else { 0 }
+$resetsAtWk = if ($null -ne $json.rate_limits.seven_day.resets_at)       { [long]$json.rate_limits.seven_day.resets_at }       else { 0 }
 
 $resetStr = "?"
 if ($resetsAt -gt 0) {
     try { $resetStr = [DateTimeOffset]::FromUnixTimeSeconds($resetsAt).ToLocalTime().ToString("HH:mm") } catch {}
+}
+# Weekly reset is days away, so it carries the date too
+$resetStrWk = "?"
+if ($resetsAtWk -gt 0) {
+    try { $resetStrWk = [DateTimeOffset]::FromUnixTimeSeconds($resetsAtWk).ToLocalTime().ToString("dd/MM HH:mm") } catch {}
 }
 
 # ── Git info ───────────────────────────────────────────────────────────────
@@ -53,29 +59,35 @@ $claudeDir   = Split-Path $PSScriptRoot -Parent  # .claude/
 $projectRoot = Split-Path $claudeDir -Parent     # project root
 
 $saveDoneFile = Join-Path $claudeDir "save-done.txt"
-$saveNotify = ""
+$saveNotify = @()
 if (Test-Path $saveDoneFile) {
     try {
-        $saveNotify = "CONTEXT.md saved at " + (Get-Content $saveDoneFile -Raw).Trim()
+        $saveNotify += "CONTEXT.md saved at " + (Get-Content $saveDoneFile -Raw).Trim()
         Remove-Item $saveDoneFile -Force -ErrorAction SilentlyContinue
     } catch {}
 }
 
-# -- Display config (also holds the 5h-threshold feature flags) --
+# -- Display config (also holds the save_on_* feature flags) --
 $cfgFile = Join-Path $claudeDir "monitor-config.json"
-$cfg = @{ show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true; save_on_5h_threshold=$true; rate_limit_5h_threshold_pct=96 }
+$cfg = @{
+    show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true
+    save_on_context_threshold=$true
+    save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
+    save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
+}
 if (Test-Path $cfgFile) {
     try {
         $c = Get-Content $cfgFile -Raw | ConvertFrom-Json
-        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_5h_threshold')) {
+        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_context_threshold','save_on_5h_threshold','save_on_weekly_threshold')) {
             if ($null -ne $c.$k) { $cfg[$k] = [bool]$c.$k }
         }
-        if ($null -ne $c.rate_limit_5h_threshold_pct) { $cfg['rate_limit_5h_threshold_pct'] = [int]$c.rate_limit_5h_threshold_pct }
+        if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
+        if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
     } catch {}
 }
 
 $stateFile = Join-Path $claudeDir "threshold-state.json"
-$state = @{ t70 = $false; t85 = $false; t95 = $false; lastPct = 0; t5h = $false; last5hResetsAt = 0 }
+$state = @{ t70 = $false; t85 = $false; t95 = $false; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
 if (Test-Path $stateFile) {
     try {
         $s = Get-Content $stateFile -Raw | ConvertFrom-Json
@@ -85,6 +97,8 @@ if (Test-Path $stateFile) {
         if ($null -ne $s.lastPct)        { $state.lastPct        = [int]$s.lastPct }
         if ($null -ne $s.t5h)            { $state.t5h            = [bool]$s.t5h }
         if ($null -ne $s.last5hResetsAt) { $state.last5hResetsAt = [long]$s.last5hResetsAt }
+        if ($null -ne $s.tWeek)            { $state.tWeek            = [bool]$s.tWeek }
+        if ($null -ne $s.lastWeekResetsAt) { $state.lastWeekResetsAt = [long]$s.lastWeekResetsAt }
     } catch {}
 }
 
@@ -115,9 +129,22 @@ if ($resetsAt -gt 0 -and $state.last5hResetsAt -gt 0 -and $resetsAt -ne $state.l
 }
 if ($resetsAt -gt 0) { $state.last5hResetsAt = $resetsAt }
 
-if ($cfg.save_on_5h_threshold -and $pct5h -ge $cfg.rate_limit_5h_threshold_pct -and -not $state.t5h) {
+if ($cfg.save_on_5h_threshold -and $pct5h -ge $cfg.rate_limit_5h_threshold_pct -and -not $state.t5h -and (Test-Path (Join-Path $hooksDir "save-context.ps1"))) {
     $state.t5h = $true
     $trigger5h = $true
+}
+
+# -- Weekly rate-limit threshold (default 96%, configurable via rate_limit_weekly_threshold_pct) --
+# Same re-arm rule as 5h: only a changed seven_day.resets_at means a new window.
+$triggerWeek = $false
+if ($resetsAtWk -gt 0 -and $state.lastWeekResetsAt -gt 0 -and $resetsAtWk -ne $state.lastWeekResetsAt) {
+    $state.tWeek = $false
+}
+if ($resetsAtWk -gt 0) { $state.lastWeekResetsAt = $resetsAtWk }
+
+if ($cfg.save_on_weekly_threshold -and $pctWeek -ge $cfg.rate_limit_weekly_threshold_pct -and -not $state.tWeek -and (Test-Path (Join-Path $hooksDir "save-context.ps1"))) {
+    $state.tWeek = $true
+    $triggerWeek = $true
 }
 
 if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null }
@@ -125,9 +152,16 @@ $state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
 
 $pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
 
+# save_on_context_threshold=false (monitor-only install): the 70/85/95 state is still
+# tracked above, but nothing is spawned and no marker is dropped. Same when
+# save-context.ps1 itself is absent: a monitor-only install has no Stop hook to
+# consume a marker, whatever a hand-edited config says.
+$saveScript = Join-Path $hooksDir "save-context.ps1"
+$canSave    = Test-Path $saveScript
+if ($trigger -and (-not $cfg.save_on_context_threshold -or -not $canSave)) { $trigger = $null }
+
 if ($trigger) {
-    $saveNotify = "Context at ${pct}% - asking Claude to write CONTEXT.md (trigger: $trigger)..."
-    $saveScript = Join-Path $hooksDir "save-context.ps1"
+    $saveNotify += "Context at ${pct}% - asking Claude to write CONTEXT.md (trigger: $trigger)..."
 
     # Snapshot first: this only refreshes the git blocks (and preserves any prose
     # already in the file), so there is always something on disk immediately.
@@ -166,8 +200,7 @@ elseif (Test-Path $pendingCtxFile) {
 }
 
 if ($trigger5h) {
-    $saveNotify = "5h rate limit at ${pct5h}% (reset ${resetStr}) - saving CONTEXT.md..."
-    $saveScript = Join-Path $hooksDir "save-context.ps1"
+    $saveNotify += "5h rate limit at ${pct5h}% (reset ${resetStr}) - asking Claude to update CONTEXT.md..."
     Start-Process powershell -ArgumentList @(
         "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", $saveScript,
@@ -184,6 +217,24 @@ if ($trigger5h) {
         resetStr  = $resetStr
     }
     $alertObj | ConvertTo-Json | Out-File (Join-Path $claudeDir "pending-5h-alert.json") -Encoding UTF8 -Force
+}
+
+if ($triggerWeek) {
+    $saveNotify += "Weekly rate limit at ${pctWeek}% (reset ${resetStrWk}) - asking Claude to update CONTEXT.md..."
+    Start-Process powershell -ArgumentList @(
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", $saveScript,
+        "-Trigger", "threshold_weekly_ratelimit",
+        "-ProjectRoot", $projectRoot
+    ) -WindowStyle Hidden
+
+    $alertObj = [ordered]@{
+        pctWeek   = $pctWeek
+        threshold = $cfg.rate_limit_weekly_threshold_pct
+        resetsAt  = $resetsAtWk
+        resetStr  = $resetStrWk
+    }
+    $alertObj | ConvertTo-Json | Out-File (Join-Path $claudeDir "pending-weekly-alert.json") -Encoding UTF8 -Force
 }
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -239,5 +290,5 @@ if ($cfg.show_week)  { $parts += "$e[34mWeek: ${pctWeek}%$reset" }
 if ($cfg.show_cost)  { $parts += "$e[33m${costStr}$reset" }
 if ($cfg.show_model) { $parts += "$e[36m${model}$reset" }
 
-if ($saveNotify) { Write-Host $saveNotify }
+foreach ($line in $saveNotify) { Write-Host $line }
 Write-Host ($parts -join " ${dim}|$reset ")

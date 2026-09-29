@@ -326,4 +326,193 @@ Describe "statusline-monitor.ps1 - context threshold marker" {
         Invoke-StatuslineMonitor -Json $json | Out-Null
         $Script:Marker | Should -Exist
     }
+
+    It "drops no marker when save-context.ps1 is missing" {
+        # Nothing would consume it and Start-Process would target a nonexistent file
+        $saveScript = Join-Path (Split-Path $Script:ScriptPath -Parent) "save-context.ps1"
+        Rename-Item $saveScript "$saveScript.bak"
+        try {
+            $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+            $out  = Invoke-StatuslineMonitor -Json $json
+            $Script:Marker | Should -Not -Exist
+            $out | Should -Not -Match 'asking Claude'
+        } finally {
+            Rename-Item "$saveScript.bak" $saveScript
+        }
+    }
+}
+
+
+Describe "statusline-monitor.ps1 - weekly rate-limit marker" {
+    # Mirrors the 5h alert: the weekly window is the only other rate limit in the
+    # payload, and hitting it is worth a heads-up too. The marker is consumed by
+    # stop-hook.ps1; re-arming keys off seven_day.resets_at changing, not pct dipping.
+
+    BeforeAll {
+        $Script:CfgFile   = Join-Path $Script:TmpClaude "monitor-config.json"
+        $Script:CfgBackup = Get-Content $Script:CfgFile -Raw
+        @{
+            show_repo = $true; show_branch = $true; show_context = $true; show_5h = $true
+            show_reset = $true; show_week = $true; show_cost = $true; show_model = $true
+            save_on_5h_threshold = $false; rate_limit_5h_threshold_pct = 96
+            save_on_weekly_threshold = $true; rate_limit_weekly_threshold_pct = 96
+        } | ConvertTo-Json | Out-File $Script:CfgFile -Encoding UTF8 -Force
+        $Script:WeekMarker = Join-Path $Script:TmpClaude "pending-weekly-alert.json"
+        $Script:WeekReset  = [long][DateTimeOffset]::UtcNow.AddDays(3).ToUnixTimeSeconds()
+
+        function Set-CfgValue([string]$Key, $Value) {
+            $c = Get-Content $Script:CfgFile -Raw | ConvertFrom-Json
+            $c | Add-Member -NotePropertyName $Key -NotePropertyValue $Value -Force
+            $c | ConvertTo-Json | Out-File $Script:CfgFile -Encoding UTF8 -Force
+        }
+    }
+
+    AfterAll {
+        $Script:CfgBackup | Out-File $Script:CfgFile -Encoding UTF8 -Force
+    }
+
+    BeforeEach {
+        foreach ($f in @("threshold-state.json", "pending-weekly-alert.json", "pending-context-save.json")) {
+            $p = Join-Path $Script:TmpClaude $f
+            if (Test-Path $p) { Remove-Item $p -Force }
+        }
+    }
+
+    It "drops the weekly marker when the weekly limit is crossed" {
+        $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:WeekMarker | Should -Exist
+    }
+
+    It "records pctWeek, threshold and a date+time reset string" {
+        $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $m = Get-Content $Script:WeekMarker -Raw | ConvertFrom-Json
+        $m.pctWeek   | Should -Be 97
+        $m.threshold | Should -Be 96
+        $m.resetsAt  | Should -Be $Script:WeekReset
+        # The weekly reset is days away, so an HH:mm alone would be meaningless
+        $m.resetStr  | Should -Match '^\d{2}/\d{2} \d{2}:\d{2}$'
+    }
+
+    It "does not drop the weekly marker below the threshold" {
+        $json = New-TestPayload -PctWeek 80 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:WeekMarker | Should -Not -Exist
+    }
+
+    It "does not re-drop the marker inside the same weekly window" {
+        $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        Remove-Item $Script:WeekMarker -Force            # simulate the Stop hook consuming it
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:WeekMarker | Should -Not -Exist
+    }
+
+    It "re-arms when seven_day.resets_at changes" {
+        $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        Remove-Item $Script:WeekMarker -Force
+        $next = New-TestPayload -PctWeek 97 -ResetsAtWeek ($Script:WeekReset + 604800) | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $next | Out-Null
+        $Script:WeekMarker | Should -Exist
+    }
+
+    It "honours a custom rate_limit_weekly_threshold_pct" {
+        Set-CfgValue rate_limit_weekly_threshold_pct 50
+        try {
+            $json = New-TestPayload -PctWeek 55 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+            Invoke-StatuslineMonitor -Json $json | Out-Null
+            $Script:WeekMarker | Should -Exist
+            (Get-Content $Script:WeekMarker -Raw | ConvertFrom-Json).threshold | Should -Be 50
+        } finally {
+            Set-CfgValue rate_limit_weekly_threshold_pct 96
+        }
+    }
+
+    It "does nothing when save_on_weekly_threshold is false" {
+        Set-CfgValue save_on_weekly_threshold $false
+        try {
+            $json = New-TestPayload -PctWeek 99 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+            Invoke-StatuslineMonitor -Json $json | Out-Null
+            $Script:WeekMarker | Should -Not -Exist
+        } finally {
+            Set-CfgValue save_on_weekly_threshold $true
+        }
+    }
+
+    It "prints a weekly notification line above the bar" {
+        $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        $out  = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match 'Weekly rate limit at 97%'
+    }
+
+    It "says it is asking Claude, not that it saved the file itself" {
+        $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        $out  = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match 'asking Claude to update CONTEXT\.md'
+        $out | Should -Not -Match 'saving CONTEXT\.md'
+    }
+
+    It "prints both notification lines when context and weekly thresholds cross together" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+        $out  = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match 'Context at 86%'
+        $out | Should -Match 'Weekly rate limit at 97%'
+    }
+
+    It "drops no marker when save-context.ps1 is missing (monitor-only install with a hand-edited flag)" {
+        $saveScript = Join-Path (Split-Path $Script:ScriptPath -Parent) "save-context.ps1"
+        Rename-Item $saveScript "$saveScript.bak"
+        try {
+            $json = New-TestPayload -PctWeek 97 -ResetsAtWeek $Script:WeekReset | ConvertTo-Json -Depth 5
+            Invoke-StatuslineMonitor -Json $json | Out-Null
+            $Script:WeekMarker | Should -Not -Exist
+        } finally {
+            Rename-Item "$saveScript.bak" $saveScript
+        }
+    }
+}
+
+Describe "statusline-monitor.ps1 - save_on_context_threshold flag" {
+    # A monitor-only install has no save-context.ps1 and no Stop hook, so the
+    # context thresholds must be switchable off without touching the display.
+
+    BeforeAll {
+        $Script:CfgFile   = Join-Path $Script:TmpClaude "monitor-config.json"
+        $Script:CfgBackup = Get-Content $Script:CfgFile -Raw
+        $c = Get-Content $Script:CfgFile -Raw | ConvertFrom-Json
+        $c | Add-Member -NotePropertyName save_on_context_threshold -NotePropertyValue $false -Force
+        $c | ConvertTo-Json | Out-File $Script:CfgFile -Encoding UTF8 -Force
+        $Script:CtxMarker = Join-Path $Script:TmpClaude "pending-context-save.json"
+    }
+
+    AfterAll {
+        $Script:CfgBackup | Out-File $Script:CfgFile -Encoding UTF8 -Force
+    }
+
+    BeforeEach {
+        foreach ($f in @("threshold-state.json", "pending-context-save.json")) {
+            $p = Join-Path $Script:TmpClaude $f
+            if (Test-Path $p) { Remove-Item $p -Force }
+        }
+    }
+
+    It "does not drop the context marker when the flag is off" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        Invoke-StatuslineMonitor -Json $json | Out-Null
+        $Script:CtxMarker | Should -Not -Exist
+    }
+
+    It "does not print the asking-Claude line when the flag is off" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        $out  = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Not -Match 'asking Claude'
+    }
+
+    It "still renders the context percentage" {
+        $json = New-TestPayload -BudgetTokens 200000 -InputTokens 172000 | ConvertTo-Json -Depth 5
+        $out  = Invoke-StatuslineMonitor -Json $json
+        $out | Should -Match '86%'
+    }
 }
