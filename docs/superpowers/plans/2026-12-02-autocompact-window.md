@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make the status bar's percentage, its `used/total` counter and the 70/85/95% context thresholds measure against the point where Claude Code's auto-compaction actually runs, instead of the model's full context window.
+**Goal:** Make the status bar's percentage, its `used/total` counter and the context thresholds measure against the point where Claude Code's auto-compaction actually runs, instead of the model's full context window; and let the user choose 1 to 3 context thresholds instead of the fixed 70/85/95 (spec addendum of 2026-12-31).
 
-**Architecture:** `statusline-monitor.ps1` resolves Claude Code's auto-compact window on every refresh (env var, then managed/local/project/user settings, per-model before top-level), subtracts a configurable buffer to get the trigger, and uses that trigger as the denominator. Thresholds re-arm after a compaction. The bash installer's `statusline-monitor.sh` gets the same logic.
+**Architecture:** `statusline-monitor.ps1` resolves Claude Code's auto-compact window on every refresh (env var, then managed/local/project/user settings, per-model before top-level), subtracts a configurable buffer to get the trigger, and uses that trigger as the denominator. Thresholds come from `context_thresholds_pct` in `monitor-config.json`, their state is one integer (`firedPct`), and they re-arm after a compaction. The bash installer's `statusline-monitor.sh` gets the same logic.
 
 **Tech Stack:** PowerShell 5.1, Pester 5, bash + python3 (jq fallback) for the `.sh` installer.
 
@@ -17,11 +17,13 @@
 - `install-v3.ps1` keeps its UTF-8 BOM. Use the Edit tool; verify with `Format-Hex install-v3.ps1 -Count 3` → `EF BB BF`.
 - The statusline must never crash: every new file read / JSON parse is inside `try {} catch {}` and falls through to the next source.
 - Paths to our own files come from `$PSScriptRoot`. Never `Get-Location` or `$env:CLAUDE_PROJECT_DIR`.
-- Exact values from the spec: `auto` on a model with `context_window_size >= 1000000` → `400000`; otherwise `auto` → `context_window_size`. Minimum valid window `100000`. Default `autocompact_buffer_tokens` = `33000`. Rearm rule: `lastPct >= 70` and `pct < 50`.
+- Exact values from the spec: `auto` on a model with `context_window_size >= 1000000` → `400000`; otherwise `auto` → `context_window_size`. Minimum valid window `100000`. Default `autocompact_buffer_tokens` = `33000`.
+- Thresholds (addendum): key `context_thresholds_pct`, default `[70, 85, 95]`, a list or a bare number; each value an integer `1..100`; invalid values dropped, duplicates collapsed, more than 3 left → the 3 highest, none left → the default. State key `firedPct` (int, `0` = none) replaces `t70`/`t85`/`t95`. Trigger name `threshold_<N>pct_used`. Rearm rule: `lastPct >= min` and `pct < min - 20`, `min` = lowest configured threshold (70/50 on the default).
+- The `ATN`/`WARN`/`CRIT` labels and the bar gradient stay on fixed 70/85/95: they are display, not save triggers.
 - Settings precedence: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` > managed > `<project>/.claude/settings.local.json` > `<project>/.claude/settings.json` > user `settings.json`. Within one file `modelSettings[<model.id>].autoCompactWindow` (exact id, then id with a trailing `[...]` stripped) beats top-level `autoCompactWindow`. First file that has a value wins, including the value `"auto"`.
 - Managed path on Windows: `$env:ProgramFiles\ClaudeCode\managed-settings.json`. User dir: `$env:CLAUDE_CONFIG_DIR` if set, else `$env:USERPROFILE\.claude`.
 - Do not stage the user's unrelated working-tree changes (`.claude/settings.json`, `.claude/hooks/post-worktree-sync.ps1`, `.claude/hooks/pre-compact.ps1`). Always `git add <explicit paths>`, never `-A` / `.`.
-- Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commits end with `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`.
 - Test command: `powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1` (131 green before this work).
 
 ## Review Focus
@@ -31,6 +33,8 @@
 3. **Payload without `model.id`** (older Claude Code) → top-level `autoCompactWindow` still applies. Pinned in Task 1 ("no model.id still reads top-level").
 4. **Usage past the trigger** (200K model really compacting at 200K while our trigger says 167K) → bar shows `>100%`, does not crash. Pinned in Task 1 ("usage past the trigger").
 5. **Statusline latency** from reading up to four JSON files per refresh → no visible slowdown. Pinned in Task 4 (measured, budget +50 ms median).
+6. **State file written by v3.7** (`t70`/`t85`/`t95`, no `firedPct`) on the first refresh after upgrading → no crash; the highest crossed threshold fires at most once more. Pinned in Task 2 ("old state file").
+7. **Hand-edited garbage in `context_thresholds_pct`** (empty list, text, 0, 150, five values) → the bar still prints and saves still fire on sane values. Pinned in Task 2 (configurable-threshold table).
 
 ---
 
@@ -189,59 +193,126 @@ git commit -m "feat: measure context against Claude Code's auto-compact trigger"
 
 ---
 
-### Task 2: Re-arm the context thresholds after a compaction
+### Task 2: Configurable context thresholds, `firedPct` state, re-arm after a compaction
 
 **Files:**
-- Modify: `.claude/hooks/statusline-monitor.ps1` (the `$isNewSession` block, line ~105)
-- Modify: `install-v3.ps1` (same lines in the here-string)
-- Test: `tests/Invoke-ThresholdLogic.Tests.ps1`
+- Modify: `.claude/hooks/statusline-monitor.ps1` (config block; state block; the `$isNewSession` block and the 95/85/70 `if` chain; the `$thresholdPct` switch in the marker block)
+- Modify: `install-v3.ps1` (same edits in the statusline here-string; `$defaultCfg` gains `context_thresholds_pct = @(70, 85, 95)` after `autocompact_buffer_tokens`; the `> Trigger:` line of the embedded `save-context.md` lists `threshold_<N>pct_used` instead of the three fixed names)
+- Modify: `.claude/commands/save-context.md` (same `> Trigger:` line)
+- Test: `tests/Invoke-ThresholdLogic.Tests.ps1`, `tests/Invoke-Installer.Tests.ps1`
 
 **Interfaces:**
-- Consumes: `$pct` relative to the trigger (Task 1); `Invoke-MonitorWithState -InitialState -Pct` (existing helper, isolated in Task 1).
-- Produces: nothing new; `t70/t85/t95` reset when `lastPct -ge 70 -and pct -lt 50`, in addition to the existing new-session rule.
+- Consumes: `$pct` relative to the trigger and the isolated `Invoke-MonitorWithState` (Task 1).
+- Produces:
+  - `ConvertTo-ThresholdList([object]$Value) -> [int[]]` in `statusline-monitor.ps1` — ascending, 1 to 3 values, per the Global Constraints rule. A `[bool]` is not a number. Never throws.
+  - `$cfg.context_thresholds_pct` `[int[]]` (already normalised).
+  - State: `firedPct` `[int]`; `t70`/`t85`/`t95` are no longer read or written.
+  - Trigger string `threshold_<N>pct_used`; marker `pending-context-save.json` carries `threshold = N`.
+  - Test helper: `Invoke-MonitorWithState` gains `[object]$Thresholds = $null` and `[switch]$KeepState`. Every call rewrites the fixture `monitor-config.json`: `autocompact_buffer_tokens = 0`, plus `context_thresholds_pct = $Thresholds` when `-Thresholds` is bound (use `$PSBoundParameters.ContainsKey`, so an empty list can be passed). `-KeepState` skips the "delete the state file" branch. New helper `Reset-ThresholdFixture` (defined in `BeforeAll`) deletes `threshold-state.json` and `pending-context-save.json`.
 
-- [ ] **Step 1: Write the failing tests** (new `Describe "Threshold logic - re-arm after compaction"` with `BeforeEach` deleting `threshold-state.json` and `pending-context-save.json`)
+- [ ] **Step 1: Migrate the existing tests to `firedPct`**
+
+Same scenarios, new assertions. Every `Describe` gets `BeforeEach` deleting `threshold-state.json` **and** `pending-context-save.json`.
+
+| Test (initial state → pct) | Assert |
+|---|---|
+| empty → 73 | `firedPct` 70, `lastPct` 73 |
+| empty → 87 | `firedPct` 85 |
+| empty → 96 | `firedPct` 95 |
+| `firedPct=70; lastPct=72` → 73 | `firedPct` 70, no `pending-context-save.json` |
+| `firedPct=85; lastPct=86` → 87 | `firedPct` 85, no marker |
+| `firedPct=70; lastPct=72` → 87 | `firedPct` 85 |
+| `firedPct=85; lastPct=80` → 3 (new session) | `firedPct` 0, `lastPct` 3 |
+| same, then (`-KeepState`) → 73 | `firedPct` 70 |
+| `firedPct=0; lastPct=15` → 3 | `firedPct` 0, `lastPct` 3 |
+| empty → 55 | `lastPct` 55 |
+| old state file `t70=$true; t85=$true; t95=$false; lastPct=86` → 87 | `firedPct` 85; `$state.PSObject.Properties.Name` does not contain `t70` |
+
+- [ ] **Step 2: Write the new failing tests**
 
 ```powershell
-It "drop from 96% to 30% re-arms all context thresholds" {
-    $state = Invoke-MonitorWithState -InitialState @{ t70=$true; t85=$true; t95=$true; lastPct=96 } -Pct 30
-    $state.t70 | Should -Be $false; $state.t85 | Should -Be $false; $state.t95 | Should -Be $false
-    $state.lastPct | Should -Be 30
+Describe "Threshold logic - configurable thresholds" {
+    BeforeEach { Reset-ThresholdFixture }   # deletes the state file and the pending marker
+
+    It "<Name>: pct <Pct> -> firedPct <Expect>" -ForEach @(
+        @{ Name='three custom, below all';      Thresholds=@(90,95,97);    Pct=89; Expect=0  }
+        @{ Name='three custom, first';          Thresholds=@(90,95,97);    Pct=91; Expect=90 }
+        @{ Name='three custom, jump to last';   Thresholds=@(90,95,97);    Pct=98; Expect=97 }
+        @{ Name='single, below';                Thresholds=@(93);          Pct=92; Expect=0  }
+        @{ Name='single, crossed';              Thresholds=@(93);          Pct=94; Expect=93 }
+        @{ Name='bare number';                  Thresholds=93;             Pct=94; Expect=93 }
+        @{ Name='unsorted list';                Thresholds=@(97,90,95);    Pct=96; Expect=95 }
+        @{ Name='duplicates';                   Thresholds=@(90,90,95);    Pct=91; Expect=90 }
+        @{ Name='four values drop the lowest';  Thresholds=@(50,60,70,80); Pct=55; Expect=0  }
+        @{ Name='four values keep the top 3';   Thresholds=@(50,60,70,80); Pct=65; Expect=60 }
+        @{ Name='invalid entries are dropped';  Thresholds=@(0,150,'x',92); Pct=93; Expect=92 }
+        @{ Name='empty list means default';     Thresholds=@();            Pct=73; Expect=70 }
+        @{ Name='text means default';           Thresholds='abc';          Pct=73; Expect=70 }
+        @{ Name='true is not a threshold';      Thresholds=$true;          Pct=73; Expect=70 }
+    ) {
+        $state = Invoke-MonitorWithState -Thresholds $Thresholds -Pct $Pct
+        $state.firedPct | Should -Be $Expect
+    }
+
+    It "the marker carries the configured threshold and a matching trigger name" {
+        Invoke-MonitorWithState -Thresholds @(90,95,97) -Pct 91 | Out-Null
+        $m = Get-Content (Join-Path $Script:TmpClaude "pending-context-save.json") -Raw | ConvertFrom-Json
+        $m.threshold | Should -Be 90
+        $m.trigger   | Should -Be "threshold_90pct_used"
+    }
 }
-It "drop from 96% to 60% does not re-arm" {
-    $state = Invoke-MonitorWithState -InitialState @{ t70=$true; t85=$true; t95=$true; lastPct=96 } -Pct 60
-    $state.t70 | Should -Be $true; $state.t95 | Should -Be $true
-}
-It "drop from 69% does not re-arm a fired threshold" {
-    $state = Invoke-MonitorWithState -InitialState @{ t70=$true; t85=$false; t95=$false; lastPct=69 } -Pct 30
-    $state.t70 | Should -Be $true
-}
-It "after the re-arm, crossing 70% again fires and leaves a marker" {
-    Invoke-MonitorWithState -InitialState @{ t70=$true; t85=$true; t95=$true; lastPct=96 } -Pct 30 | Out-Null
-    $state = Invoke-MonitorWithState -InitialState $null -Pct 72   # helper must NOT delete the state here
-    $state.t70 | Should -Be $true
-    Join-Path $Script:TmpClaude "pending-context-save.json" | Should -Exist
+
+Describe "Threshold logic - re-arm after compaction" {
+    BeforeEach { Reset-ThresholdFixture }
+
+    It "default thresholds: 96% -> 30% re-arms" {
+        (Invoke-MonitorWithState -InitialState @{ firedPct=95; lastPct=96 } -Pct 30).firedPct | Should -Be 0
+    }
+    It "default thresholds: 96% -> 60% does not re-arm" {
+        (Invoke-MonitorWithState -InitialState @{ firedPct=95; lastPct=96 } -Pct 60).firedPct | Should -Be 95
+    }
+    It "a drop that starts below the lowest threshold does not re-arm" {
+        (Invoke-MonitorWithState -InitialState @{ firedPct=70; lastPct=69 } -Pct 30).firedPct | Should -Be 70
+    }
+    It "custom 90/95/97: 98% -> 75% does not re-arm, 98% -> 69% does" {
+        (Invoke-MonitorWithState -Thresholds @(90,95,97) -InitialState @{ firedPct=97; lastPct=98 } -Pct 75).firedPct | Should -Be 97
+        (Invoke-MonitorWithState -Thresholds @(90,95,97) -InitialState @{ firedPct=97; lastPct=98 } -Pct 69).firedPct | Should -Be 0
+    }
+    It "after the re-arm, crossing 70% again fires and leaves a marker" {
+        Invoke-MonitorWithState -InitialState @{ firedPct=95; lastPct=96 } -Pct 30 | Out-Null
+        (Invoke-MonitorWithState -KeepState -Pct 72).firedPct | Should -Be 70
+        Join-Path $Script:TmpClaude "pending-context-save.json" | Should -Exist
+    }
 }
 ```
 
-The last test needs the second call to keep the state file: add a `[switch]$KeepState` to `Invoke-MonitorWithState` that skips the delete branch, and call it with `-KeepState`.
+In `Invoke-Installer.Tests.ps1`:
+- `Describe "install-v3.ps1 - monitor-config.json"`: `It "defaults context_thresholds_pct to 70, 85, 95" { @($Script:CleanCfg.context_thresholds_pct) | Should -Be @(70, 85, 95) }`
+- `Describe "...switching a full install to monitor-only"`: in `BeforeAll`, next to `autocompact_buffer_tokens`, set `context_thresholds_pct` to `@(93)`; in the two tests that already assert `autocompact_buffer_tokens` add `@(<cfg>.context_thresholds_pct) | Should -Be @(93)`.
 
-- [ ] **Step 2: Run to verify they fail**
+- [ ] **Step 3: Run to verify they fail**
 
-Run: `powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester tests/Invoke-ThresholdLogic.Tests.ps1 -Output Detailed"`
-Expected: the "96% to 30%" and "crossing 70% again" tests FAIL; the two "does not re-arm" tests PASS.
+Run: `powershell -NoProfile -ExecutionPolicy Bypass -File .superpowers/sdd/2026-12-02-autocompact-window/run.ps1 -Paths tests/Invoke-ThresholdLogic.Tests.ps1,tests/Invoke-Installer.Tests.ps1`
+Expected: every `firedPct` assertion FAILS (the key does not exist yet), the installer default is `$null`.
 
-- [ ] **Step 3: Implement**
+- [ ] **Step 4: Implement in `.claude/hooks/statusline-monitor.ps1`**
 
-`$isCompacted = ($state.lastPct -ge 70) -and ($pct -lt 50)`; reset `t70/t85/t95` when `$isNewSession -or $isCompacted`. One comment line: a compaction (or raising `/autocompact` mid-session) drops pct sharply and opens room for a new cycle. Mirror into `install-v3.ps1`.
+- `ConvertTo-ThresholdList` next to the Task 1 functions; `$cfg` default `context_thresholds_pct=@(70,85,95)`, overwritten by `ConvertTo-ThresholdList $c.context_thresholds_pct` when the key is present.
+- State hashtable: `firedPct = 0` instead of `t70/t85/t95`; read it with `[int]`.
+- Reset `firedPct = 0` when `$isNewSession` or `$isCompacted`, with `$min = $cfg.context_thresholds_pct[0]` and `$isCompacted = ($state.lastPct -ge $min) -and ($pct -lt ($min - 20))`. One comment line: a compaction (or raising `/autocompact` mid-session) drops pct sharply and opens room for a new cycle.
+- Fire: `$crossed` = highest configured threshold `-le $pct`; when it exists and is `-gt $state.firedPct`, set `$state.firedPct = $crossed` and `$trigger = "threshold_${crossed}pct_used"`. This replaces the three-branch chain.
+- Marker: `threshold = $crossed` (the `switch` on the trigger name goes away).
+- The `$alert` label block and the bar gradient are untouched.
 
-- [ ] **Step 4: Run the full suite** — `tests/Run-Tests.ps1`, expected all PASS.
+- [ ] **Step 5: Mirror into `install-v3.ps1`** (here-string, `$defaultCfg`, `> Trigger:` line) and update `.claude/commands/save-context.md`. `context_thresholds_pct` is a user key: not in `$modeKeys`. Check the BOM.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Run the full suite** — `tests/Run-Tests.ps1`, expected all PASS.
+
+- [ ] **Step 7: Commit**
 
 ```bash
-git add .claude/hooks/statusline-monitor.ps1 install-v3.ps1 tests/Invoke-ThresholdLogic.Tests.ps1
-git commit -m "feat: re-arm context thresholds after a compaction"
+git add .claude/hooks/statusline-monitor.ps1 .claude/commands/save-context.md install-v3.ps1 tests/Invoke-ThresholdLogic.Tests.ps1 tests/Invoke-Installer.Tests.ps1
+git commit -m "feat: configurable context thresholds, re-armed after a compaction"
 ```
 
 ---
@@ -249,16 +320,16 @@ git commit -m "feat: re-arm context thresholds after a compaction"
 ### Task 3: Same behaviour in `install-v3.sh`
 
 **Files:**
-- Modify: `install-v3.sh` — default config heredoc (~line 140–155) and python merge (~158–192); statusline python block (222–307); jq fallback (308–335); rearm line 382.
+- Modify: `install-v3.sh` — default config heredoc (~line 140–155) and python merge (~158–192); statusline python block (222–307); jq fallback (308–335); state read/write (344–351, 427–429); new-session line 382 and the threshold chain 385–387; marker `case` 451–452; `> Trigger:` line 1014; header/summary text mentioning 70/85/95 (lines 4, 44, 1273).
 
 **Interfaces:**
 - Consumes: the rules from Task 1/2 (Global Constraints).
-- Produces: python functions inside the statusline heredoc: `window_tokens(value) -> int | str | None` (mirror of `ConvertTo-WindowTokens`), `settings_files(project_dir) -> list[str]`, `resolve_trigger(model_id, model_window, buffer, files) -> int`. Managed path by `sys.platform`: `darwin` → `/Library/Application Support/ClaudeCode/managed-settings.json`; `win32`/`cygwin`/`msys` → `os.environ["ProgramFiles"]\ClaudeCode\managed-settings.json`; else `/etc/claude-code/managed-settings.json`. User dir: `CLAUDE_CONFIG_DIR` or `~/.claude`. Buffer: `autocompact_buffer_tokens` from `<project_dir>/.claude/monitor-config.json`, default 33000.
+- Produces: python functions inside the statusline heredoc: `window_tokens(value) -> int | str | None` (mirror of `ConvertTo-WindowTokens`), `settings_files(project_dir) -> list[str]`, `resolve_trigger(model_id, model_window, buffer, files) -> int`. Managed path by `sys.platform`: `darwin` → `/Library/Application Support/ClaudeCode/managed-settings.json`; `win32`/`cygwin`/`msys` → `os.environ["ProgramFiles"]\ClaudeCode\managed-settings.json`; else `/etc/claude-code/managed-settings.json`. User dir: `CLAUDE_CONFIG_DIR` or `~/.claude`. Buffer: `autocompact_buffer_tokens` from `<project_dir>/.claude/monitor-config.json`, default 33000. Thresholds: python function `threshold_list(value) -> list[int]` (mirror of `ConvertTo-ThresholdList`), exported to bash as `THRESHOLDS` (space-separated, ascending). State: bash var `fired_pct`, JSON key `firedPct`; `t70`/`t85`/`t95` are no longer read or written.
 
 - [ ] **Step 1: Python path** — implement the three functions; pct/`tok_str` use the trigger exactly as Task 1 Step 6; print nothing new to bash except the already-exported `PCT` and `TOK_STR`.
 - [ ] **Step 2: jq fallback** — bash function `resolve_trigger_jq` with the same precedence; per file `jq -r --arg m "$MODEL_ID" '(.modelSettings[$m].autoCompactWindow // .modelSettings[($m|sub("\\[.*\\]$";""))].autoCompactWindow // .autoCompactWindow // empty)'`; `autoCompactEnabled` via `jq -r '.autoCompactEnabled // empty'`; suffix parsing in bash/awk. `TOK_STR` becomes `${TOKENS_USED}/${TRIGGER}` (raw numbers, as the jq path does today).
-- [ ] **Step 3: Rearm** — line 382 adds `|| { [ "$last_pct" -ge 70 ] && [ "$PCT" -lt 50 ]; }` semantics with the same reset.
-- [ ] **Step 4: Config default** — `"autocompact_buffer_tokens": 33000` in the created-defaults heredoc and in the python merge's default dict (not a mode key).
+- [ ] **Step 3: Thresholds and rearm** — the chain at 385–387 becomes a loop over `$THRESHOLDS` that keeps the highest value `<= $PCT`; fire when it is `> $fired_pct`, with `TRIGGER="threshold_${crossed}pct_used"` and `THRESHOLD_PCT=$crossed` (the `case` at 451–452 goes away). Reset `fired_pct=0` on the existing new-session rule or when `last_pct >= min` and `PCT < min - 20`. jq path: `jq -r '.context_thresholds_pct | if type=="array" then .[] else . end'`, validated in bash with the same rule; no jq and no python → `THRESHOLDS="70 85 95"`.
+- [ ] **Step 4: Config default** — `"autocompact_buffer_tokens": 33000` and `"context_thresholds_pct": [70, 85, 95]` in the created-defaults heredoc and in the python merge's default dict (not mode keys). `> Trigger:` line lists `threshold_<N>pct_used`.
 - [ ] **Step 5: Verify by hand** (no bash test suite exists). In Git Bash, with a `python3` shim (`python3` here is the Windows Store stub):
 
 ```bash
@@ -271,6 +342,8 @@ P='{"model":{"id":"claude-fable-5-2","display_name":"Fable"},"context_window":{"
 echo "$P" | PATH="$T/bin:$PATH" CLAUDE_CONFIG_DIR="$T/user" bash .claude/hooks/statusline-monitor.sh   # expect 64% (233k/367k)
 echo '{"modelSettings":{"claude-fable-5-2":{"autoCompactWindow":500000}}}' > "$T/user/settings.json"
 echo "$P" | PATH="$T/bin:$PATH" CLAUDE_CONFIG_DIR="$T/user" bash .claude/hooks/statusline-monitor.sh   # expect 50% (233k/467k)
+# thresholds: set "context_thresholds_pct": [40, 45] in .claude/monitor-config.json, delete .claude/threshold-state.json, run again
+cat .claude/threshold-state.json   # expect "firedPct": 45
 ```
 
 Then repeat the two runs with a PATH that hides python3 but has `jq` (if `jq` is installed; if not, note in the commit that the jq path was not exercised): expect `233000/367000` and `233000/467000`.
@@ -288,8 +361,9 @@ git commit -m "feat(sh): auto-compact trigger and post-compaction re-arm in the 
 ### Task 4: Docs, latency check, real-session check
 
 **Files:**
-- Modify: `README.md` (percentage section ~line 34–36; monitor-config keys; troubleshooting: `--autocompact` not visible, tune `autocompact_buffer_tokens` if the bar passes 100% without compacting)
-- Modify: `CLAUDE.md` (Versão atual → 3.8 with one-paragraph summary, previous → 3.7; "Cálculo de porcentagem" rewritten around the trigger; "Configuração de display" lists `autocompact_buffer_tokens` as a user key preserved on reinstall; "Regras de threshold" adds the post-compaction rearm; test count; "Como testar" adds: set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in a shell and pipe a payload to see the denominator change)
+- Modify: `tests/README.md` (threshold wording)
+- Modify: `README.md` (percentage section ~line 34–36; monitor-config keys incl. `context_thresholds_pct` with the `[90, 95, 97]` and `[93]` examples and the validation rule; troubleshooting: `--autocompact` not visible, tune `autocompact_buffer_tokens` if the bar passes 100% without compacting)
+- Modify: `CLAUDE.md` (Versão atual → 3.8 with one-paragraph summary, previous → 3.7; "Cálculo de porcentagem" rewritten around the trigger; "Configuração de display" lists `autocompact_buffer_tokens` as a user key preserved on reinstall; "Regras de threshold" rewritten around `context_thresholds_pct` / `firedPct` / `threshold_<N>pct_used` and the post-compaction rearm; every other "70/85/95" that describes behaviour (not the fixed labels) updated; test count; "Como testar" adds: set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in a shell and pipe a payload to see the denominator change)
 - Modify: `CONTEXT.md` (refresh to v3.8 state)
 
 - [ ] **Step 1: Latency** — median of 20 runs of the hook with a 1M payload, on `master`'s version vs this branch:

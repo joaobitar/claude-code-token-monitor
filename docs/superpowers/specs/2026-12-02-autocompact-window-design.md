@@ -27,7 +27,7 @@ Objetivo do usuário: **100% na barra = compactação roda agora.**
 
 - Ler `--autocompact` (exigiria inspecionar a linha de comando do processo pai: 100–300ms por refresh em PS 5.1). Limitação documentada.
 - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`: comportamento não verificável na doc. Ignorado.
-- Mudar os thresholds 70/85/95 ou os alertas de rate limit.
+- Mudar os alertas de rate limit. (Os thresholds de contexto passaram a ser configuráveis em 2026-12-31 — ver "Adendo".)
 
 ## Anti-objetivos
 
@@ -74,6 +74,37 @@ Objetivo do usuário: **100% na barra = compactação roda agora.**
 - Ordem entre escopos (user `modelSettings` vs project `autoCompactWindow` geral) não é documentada; escolhi "primeiro escopo com valor vence", igual à precedência geral de settings do Claude Code.
 - Rearme pós-compactação incluído (você escolheu A e não respondeu sobre ele — risque aqui se não quiser).
 - Spec não commitado até você mandar (estou na `master`).
+
+## Adendo (2026-12-31): thresholds de contexto configuráveis
+
+Aprovado pelo usuário em 2026-12-31, junto com a retomada da v3.8.
+
+**Intenção**: com a barra medida contra o gatilho de compactação, 70/85/95 fixos deixam de servir para todo mundo. O usuário quer escolher de 1 a 3 pontos de disparo (ex.: `90, 95, 97`, ou só `93`).
+
+**Abordagens**
+
+| | Abordagem | Veredito |
+|---|---|---|
+| **A** | Uma chave lista `context_thresholds_pct` + estado `firedPct` (um inteiro) | **Escolhida.** Uma chave, qualquer quantidade de 1 a 3, estado não depende dos valores |
+| B | Três chaves escalares (`context_threshold_1_pct`...) | Verboso; ordem e "desligar um" ficam ambíguos |
+| C | Manter `t70/t85/t95` no estado e mapear por posição | Nomes presos aos valores antigos; quebra se a config muda no meio da sessão |
+
+**Design**
+
+- `monitor-config.json` → `"context_thresholds_pct": [70, 85, 95]` (default). Chave do usuário: o instalador só acrescenta se faltar, nunca regrava (não é `save_on_*`).
+- Aceita lista ou um número solto. Cada valor: inteiro de 1 a 100. Valores inválidos são descartados; duplicatas colapsam; se sobrar mais de 3, valem os 3 maiores; se não sobrar nenhum (ou a chave faltar), vale o default.
+- A porcentagem comparada é a mesma da barra (contra o gatilho `T`).
+- Estado: `t70/t85/t95` saem de `threshold-state.json`; entra `firedPct` (maior threshold já disparado no ciclo, `0` = nenhum). Disparo: `crossed` = maior threshold `≤ pct`; dispara se `crossed > firedPct` e grava `firedPct = crossed`. É a regra atual ("dispara o mais alto cruzado, marca os menores") com um número só. State file antigo sem `firedPct` conta como `0`.
+- Trigger: `threshold_<N>pct_used`, com `N` = threshold disparado. `stop-hook.ps1` e `save-context.ps1` já tratam o valor como texto livre; o marcador `pending-context-save.json` leva `threshold = N`.
+- Reset de `firedPct` (= rearme): nova sessão (`lastPct > 20` e `pct < 5`, como hoje) **ou** pós-compactação: `lastPct ≥ min` e `pct < min − 20`, onde `min` é o menor threshold configurado. No default dá os mesmos 70/50 da seção "Rearme pós-compactação" acima, que este adendo substitui.
+
+**Decisões minhas**
+
+- Rótulos `ATN/WARN/CRIT` e o gradiente da barra continuam em 70/85/95 fixos: são display, não gatilho de save.
+- Sem pergunta nova no instalador; quem quer outros valores edita o JSON.
+- Mais de 3 valores: ficam os 3 maiores (os mais próximos da compactação são os que importam).
+
+**Escopo extra**: mesma lógica no `statusline-monitor.sh` do `install-v3.sh`; `tests/Invoke-ThresholdLogic.Tests.ps1` migra de `t70/t85/t95` para `firedPct`; README e CLAUDE.md documentam a chave.
 
 ## Para o implementador decidir
 
