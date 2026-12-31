@@ -1247,7 +1247,9 @@ with open(sys.argv[1]) as f:
     s = json.load(f)
 install_hooks = (sys.argv[2] == "true")
 
-s["statusLine"] = {"type": "command", "command": "bash $HOOKS_DIR/statusline-monitor.sh"}
+# refreshInterval (seconds): the bar otherwise goes quiet while the main session
+# waits on subagents - when their models are worth showing.
+s["statusLine"] = {"type": "command", "command": "bash $HOOKS_DIR/statusline-monitor.sh", "refreshInterval": 10}
 if install_hooks:
     s.setdefault("hooks", {})
     s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command": "bash $HOOKS_DIR/pre-compact.sh"}]}]
@@ -1284,7 +1286,8 @@ elif [ "$INSTALL_HOOKS" = false ]; then
 {
   "statusLine": {
     "type": "command",
-    "command": "bash $HOOKS_DIR/statusline-monitor.sh"
+    "command": "bash $HOOKS_DIR/statusline-monitor.sh",
+    "refreshInterval": 10
   },
   "hooks": {
     "PostToolUse": [
@@ -1307,7 +1310,8 @@ else
 {
   "statusLine": {
     "type": "command",
-    "command": "bash $HOOKS_DIR/statusline-monitor.sh"
+    "command": "bash $HOOKS_DIR/statusline-monitor.sh",
+    "refreshInterval": 10
   },
   "hooks": {
     "PreCompact": [

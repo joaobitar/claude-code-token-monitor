@@ -1084,6 +1084,9 @@ $newSettings = [ordered]@{
     statusLine = [ordered]@{
         type    = "command"
         command = "powershell -NoProfile -NonInteractive -File `"$statuslineHook`""
+        # Seconds. The bar otherwise only re-runs on main-session events and goes quiet
+        # while that session waits on subagents - when their models are worth showing.
+        refreshInterval = 10
     }
     hooks = [ordered]@{ PostToolUse = $worktreeSyncEntry }
 }

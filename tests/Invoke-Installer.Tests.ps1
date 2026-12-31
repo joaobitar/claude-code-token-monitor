@@ -68,6 +68,13 @@ Describe "install-v3.ps1 - settings.json" {
         $s = Get-Content (Join-Path $Script:TmpClean ".claude\settings.json") -Raw | ConvertFrom-Json
         $s.statusLine.type | Should -Be "command"
     }
+
+    It "settings.json statusLine refreshes every 10 seconds" {
+        # Without a timer the bar goes quiet while the main session waits on subagents,
+        # which is exactly when the subagent models are worth showing.
+        $s = Get-Content (Join-Path $Script:TmpClean ".claude\settings.json") -Raw | ConvertFrom-Json
+        $s.statusLine.refreshInterval | Should -Be 10
+    }
 }
 
 Describe "install-v3.ps1 - hook files" {
@@ -204,6 +211,7 @@ Describe "install-v3.ps1 - monitor-only install (-NoHooks)" {
     It "writes settings.json with statusLine and only the worktree-sync hook" {
         $s = Get-Content (Join-Path $Script:TmpNoHooks ".claude\settings.json") -Raw | ConvertFrom-Json
         $s.statusLine.type | Should -Be "command"
+        $s.statusLine.refreshInterval | Should -Be 10
         @($s.hooks.PSObject.Properties.Name) | Should -Be @("PostToolUse")
         ($s | ConvertTo-Json -Depth 10) | Should -Match 'post-worktree-sync\.ps1'
         ($s | ConvertTo-Json -Depth 10) | Should -Not -Match 'stop-hook\.ps1'
@@ -327,6 +335,7 @@ Describe "install-v3.ps1 - reinstall behaviour" {
     It "settings.json still has statusLine after reinstall merge" {
         $s = Get-Content (Join-Path $Script:TmpReinstall ".claude\settings.json") -Raw | ConvertFrom-Json
         $s.statusLine | Should -Not -BeNullOrEmpty
+        $s.statusLine.refreshInterval | Should -Be 10
     }
 
     It "settings.json still has hooks after reinstall merge" {
