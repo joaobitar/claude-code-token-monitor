@@ -148,6 +148,10 @@ Describe "install-v3.ps1 - monitor-config.json" {
     It "defaults autocompact_buffer_tokens to 33000" {
         $Script:CleanCfg.autocompact_buffer_tokens | Should -Be 33000
     }
+
+    It "defaults context_thresholds_pct to 70, 85, 95" {
+        @($Script:CleanCfg.context_thresholds_pct) | Should -Be @(70, 85, 95)
+    }
 }
 
 Describe "install-v3.ps1 - generated hooks match the repo hooks" {
@@ -245,6 +249,7 @@ Describe "install-v3.ps1 - switching a full install to monitor-only" {
         $c = Get-Content $cfgPath -Raw | ConvertFrom-Json
         $c.show_cost = $false
         $c | Add-Member -NotePropertyName autocompact_buffer_tokens -NotePropertyValue 20000 -Force
+        $c | Add-Member -NotePropertyName context_thresholds_pct -NotePropertyValue @(93) -Force
         $c | ConvertTo-Json | Out-File $cfgPath -Encoding UTF8
 
         Invoke-Installer -TargetDir $Script:TmpDowngrade -ExtraArgs "-NoHooks" | Out-Null
@@ -279,6 +284,7 @@ Describe "install-v3.ps1 - switching a full install to monitor-only" {
         $Script:DownCfg.save_on_weekly_threshold  | Should -BeFalse
         $Script:DownCfg.show_cost                 | Should -BeFalse
         $Script:DownCfg.autocompact_buffer_tokens | Should -Be 20000
+        @($Script:DownCfg.context_thresholds_pct) | Should -Be @(93)
     }
 
     It "a later full install turns save_on_* back on" {
@@ -289,6 +295,7 @@ Describe "install-v3.ps1 - switching a full install to monitor-only" {
         $c.save_on_weekly_threshold  | Should -BeTrue
         $c.show_cost                 | Should -BeFalse
         $c.autocompact_buffer_tokens | Should -Be 20000
+        @($c.context_thresholds_pct) | Should -Be @(93)
         Join-Path $Script:TmpDowngrade ".claude\hooks\stop-hook.ps1" | Should -Exist
     }
 }

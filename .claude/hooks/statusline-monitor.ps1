@@ -24,6 +24,21 @@ $cfg = @{
     save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
     save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
     autocompact_buffer_tokens=33000
+    context_thresholds_pct=@(70, 85, 95)
+}
+
+# 1 to 3 whole percentages (1-100), ascending; of more than 3 the highest win.
+# Anything unusable falls back to 70/85/95.
+function ConvertTo-ThresholdList($Value) {
+    $list = @()
+    foreach ($v in @($Value)) {
+        if ($null -eq $v -or $v -is [bool]) { continue }
+        $n = 0
+        if ([int]::TryParse([string]$v, [ref]$n) -and $n -ge 1 -and $n -le 100) { $list += $n }
+    }
+    $list = @($list | Sort-Object -Unique | Select-Object -Last 3)
+    if ($list.Count -eq 0) { return @(70, 85, 95) }
+    return $list
 }
 if (Test-Path $cfgFile) {
     try {
@@ -34,6 +49,7 @@ if (Test-Path $cfgFile) {
         if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
         if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
         if ($null -ne $c.autocompact_buffer_tokens)       { $cfg['autocompact_buffer_tokens']       = [int]$c.autocompact_buffer_tokens }
+        if ($null -ne $c.context_thresholds_pct)          { $cfg['context_thresholds_pct']          = @(ConvertTo-ThresholdList $c.context_thresholds_pct) }
     } catch {}
 }
 
@@ -163,13 +179,12 @@ if (Test-Path $saveDoneFile) {
 }
 
 $stateFile = Join-Path $claudeDir "threshold-state.json"
-$state = @{ t70 = $false; t85 = $false; t95 = $false; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
+# firedPct = highest context threshold already fired in this cycle (0 = none)
+$state = @{ firedPct = 0; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
 if (Test-Path $stateFile) {
     try {
         $s = Get-Content $stateFile -Raw | ConvertFrom-Json
-        if ($null -ne $s.t70)            { $state.t70            = [bool]$s.t70 }
-        if ($null -ne $s.t85)            { $state.t85            = [bool]$s.t85 }
-        if ($null -ne $s.t95)            { $state.t95            = [bool]$s.t95 }
+        if ($null -ne $s.firedPct)       { $state.firedPct       = [int]$s.firedPct }
         if ($null -ne $s.lastPct)        { $state.lastPct        = [int]$s.lastPct }
         if ($null -ne $s.t5h)            { $state.t5h            = [bool]$s.t5h }
         if ($null -ne $s.last5hResetsAt) { $state.last5hResetsAt = [long]$s.last5hResetsAt }
@@ -178,21 +193,20 @@ if (Test-Path $stateFile) {
     } catch {}
 }
 
+$thresholds   = $cfg.context_thresholds_pct
+$minThreshold = $thresholds[0]
 $isNewSession = ($state.lastPct -gt 20) -and ($pct -lt 5)
-if ($isNewSession) { $state.t70 = $false; $state.t85 = $false; $state.t95 = $false }
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
+$isCompacted  = ($state.lastPct -ge $minThreshold) -and ($pct -lt ($minThreshold - 20))
+if ($isNewSession -or $isCompacted) { $state.firedPct = 0 }
 
-# Fire highest newly-crossed threshold; mark all lower ones done to avoid duplicates
-# when usage jumps across multiple boundaries (e.g. 60% -> 87% skipping 70%)
+# Fire the highest newly-crossed threshold only: a jump across several boundaries
+# (e.g. 60% -> 87% over 70 and 85) yields one save, not one per boundary
 $trigger = $null
-if ($pct -ge 95 -and -not $state.t95) {
-    $state.t95 = $true; $state.t85 = $true; $state.t70 = $true
-    $trigger = "threshold_95pct_used"
-} elseif ($pct -ge 85 -and -not $state.t85) {
-    $state.t85 = $true; $state.t70 = $true
-    $trigger = "threshold_85pct_used"
-} elseif ($pct -ge 70 -and -not $state.t70) {
-    $state.t70 = $true
-    $trigger = "threshold_70pct_used"
+$crossed = @($thresholds | Where-Object { $_ -le $pct }) | Select-Object -Last 1
+if ($crossed -and $crossed -gt $state.firedPct) {
+    $state.firedPct = $crossed
+    $trigger = "threshold_${crossed}pct_used"
 }
 $state.lastPct = $pct
 
@@ -228,7 +242,7 @@ $state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
 
 $pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
 
-# save_on_context_threshold=false (monitor-only install): the 70/85/95 state is still
+# save_on_context_threshold=false (monitor-only install): the threshold state is still
 # tracked above, but nothing is spawned and no marker is dropped. Same when
 # save-context.ps1 itself is absent: a monitor-only install has no Stop hook to
 # consume a marker, whatever a hand-edited config says.
@@ -252,14 +266,9 @@ if ($trigger) {
     # it has no access to the conversation. statusLine stdout is terminal-only and
     # invisible to the model, so leave a marker for stop-hook.ps1 - the one hook
     # whose stdout Claude Code feeds back - to turn into a decision:block.
-    $thresholdPct = switch ($trigger) {
-        "threshold_95pct_used" { 95 }
-        "threshold_85pct_used" { 85 }
-        default                { 70 }
-    }
     $pendingObj = [ordered]@{
         pct       = $pct
-        threshold = $thresholdPct
+        threshold = $crossed
         trigger   = $trigger
         createdAt = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     }
