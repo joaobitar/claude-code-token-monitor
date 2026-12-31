@@ -4,15 +4,15 @@
 
 Sistema de monitoramento de tokens para Claude Code CLI. Instala hooks que:
 1. Exibem uma barra de status em tempo real no rodapé do Claude Code
-2. Salvam `CONTEXT.md` automaticamente em 70%, 85% e 95% de uso da janela de contexto
+2. Salvam `CONTEXT.md` automaticamente em thresholds configuráveis (default 70%, 85% e 95%) do caminho até a compactação automática
 3. Salvam `CONTEXT.md` antes de compactação automática de sessão (pre-compact hook)
 4. Disponibilizam o slash command `/save-context` para save manual
 5. Ao cruzar um limite configurável (default 96%) do rate limit de 5h, salvam `CONTEXT.md` e forçam Claude a avisar o usuário e perguntar sobre agendar reinício automático (Stop hook)
 6. Ao cruzar um limite configurável (default 96%) do rate limit semanal, salvam `CONTEXT.md` e forçam Claude a avisar o usuário com a data/hora em que a janela renova (Stop hook, sem pergunta de reinício)
 
-**Versão atual**: 3.7 — alerta de rate limit **semanal** espelhando o de 5h (`save_on_weekly_threshold`, `rate_limit_weekly_threshold_pct`, marcador `pending-weekly-alert.json`, estado `tWeek`/`lastWeekResetsAt`); nova chave `save_on_context_threshold` que desliga o save de 70/85/95% sem mexer no display; e **modo monitor-only** no instalador (pergunta `Install the CONTEXT.md hooks? [Y/n]`, ou `-NoHooks` / `--no-hooks`), que instala só a barra de status e grava os três `save_on_*` como `false`. Suíte foi de 89 para 131 testes, incluindo um que compara os hooks gerados pelo instalador com os do repo.
+**Versão atual**: 3.8 — a barra e os thresholds de contexto passam a ser medidos contra o **gatilho de compactação automática** do Claude Code (janela de autocompact resolvida a cada refresh a partir de env var e settings, menos `autocompact_buffer_tokens`), não contra `context_window_size`; os thresholds viram configuráveis (`context_thresholds_pct`, 1 a 3 valores, default `[70, 85, 95]`); o estado `t70`/`t85`/`t95` vira um inteiro `firedPct`; e os thresholds rearmam depois de uma compactação. Suíte foi de 131 para 179 testes.
 
-**Versão anterior**: 3.6 — `CONTEXT.md` deixa de ser salvo vazio nos thresholds. O hook não escreve mais as seções de prosa (ele não vê a conversa); ele deixa um marcador que o `stop-hook.ps1` converte em `decision:block`, obrigando Claude a reescrever o arquivo com o estado real da sessão. `save-context.ps1` passou a modo preserve, o instalador oferece adicionar o ponteiro de `CONTEXT.md` no `CLAUDE.md` do projeto.
+**Versão anterior**: 3.7 — alerta de rate limit **semanal** espelhando o de 5h (`save_on_weekly_threshold`, `rate_limit_weekly_threshold_pct`, marcador `pending-weekly-alert.json`, estado `tWeek`/`lastWeekResetsAt`); nova chave `save_on_context_threshold` que desliga o save de 70/85/95% sem mexer no display; e **modo monitor-only** no instalador (pergunta `Install the CONTEXT.md hooks? [Y/n]`, ou `-NoHooks` / `--no-hooks`), que instala só a barra de status e grava os três `save_on_*` como `false`. Suíte foi de 89 para 131 testes, incluindo um que compara os hooks gerados pelo instalador com os do repo.
 
 ---
 
@@ -36,7 +36,7 @@ token_monitor/
     ├── pending-weekly-alert.json     ← Marcador runtime: alerta semanal pendente pro stop-hook.ps1 consumir (gitignored)
     ├── monitor-config.json           ← Configuração de campos do display (editável pelo usuário)
     ├── hooks/
-    │   ├── statusline-monitor.ps1   ← Status bar + threshold check 70/85/95 + 5h + semanal (ponto central)
+    │   ├── statusline-monitor.ps1   ← Status bar + thresholds de contexto + 5h + semanal (ponto central)
     │   ├── save-context.ps1         ← Snapshot de git + preserve das seções de prosa do CONTEXT.md
     │   ├── pre-compact.ps1          ← Hook PreCompact
     │   └── stop-hook.ps1            ← Hook Stop — converte os marcadores em decision:block pro modelo
@@ -55,8 +55,9 @@ token_monitor/
 ```
 Claude Code (a cada mensagem)
   → statusline-monitor.ps1 (stdin: JSON payload)
-      ├── Calcula pct = ceil((input+output+cache_write+cache_read) / budget_tokens × 100)
-      ├── Verifica thresholds de contexto (70/85/95%) vs threshold-state.json
+      ├── Resolve o gatilho de compactação (janela de autocompact − autocompact_buffer_tokens)
+      ├── Calcula pct = ceil((total_input_tokens + total_output_tokens) / gatilho × 100)
+      ├── Verifica thresholds de contexto (context_thresholds_pct, default 70/85/95%) vs threshold-state.json
       │     └── Se cruzado → Start-Process save-context.ps1 (background, só snapshot git) +
       │         escreve .claude/pending-context-save.json
       ├── Verifica threshold de rate limit 5h (default 96%, configurável) vs pct5h do payload
@@ -90,10 +91,14 @@ Claude Code (/save-context)
       └── Claude gera CONTEXT.md com conteúdo real (não apenas placeholders)
 ```
 
-### Regras de threshold (contexto: 70/85/95%)
+### Regras de threshold (contexto: `context_thresholds_pct`, default 70/85/95%)
 
-- Estado persistido em `.claude/threshold-state.json` (reseta se `pct < 5%` após `pct > 20%` = nova sessão)
-- Dispara o threshold mais alto cruzado; marca todos os menores como feitos (evita duplicatas em jumps, ex: 60% → 87% dispara apenas o 85%)
+- Os thresholds vêm de `monitor-config.json` → `context_thresholds_pct`: lista (ou número solto) com 1 a 3 inteiros de 1 a 100. `ConvertTo-ThresholdList` normaliza: descarta inválidos e `bool`, colapsa duplicatas, ordena, fica com os 3 maiores; se não sobra nada, vale `70, 85, 95`
+- Estado persistido em `.claude/threshold-state.json` como **um inteiro**, `firedPct` = maior threshold já disparado no ciclo (`0` = nenhum). Não existem mais `t70`/`t85`/`t95`; um state file antigo é lido como `firedPct = 0` (no máximo um save repetido após o upgrade)
+- Dispara quando o maior threshold `≤ pct` é maior que `firedPct`. Isso é a regra antiga ("dispara o mais alto cruzado, marca os menores como feitos") com um número só: 60% → 87% dispara apenas o 85
+- `firedPct` volta a `0` em dois casos: **nova sessão** (`lastPct > 20` e `pct < 5`) e **compactação** (`lastPct ≥ min` e `pct < min − 20`, `min` = menor threshold; no default, de ≥ 70% para < 50%). O segundo existe porque uma sessão longa compacta mais de uma vez e cada ciclo precisa do seu save; subir `/autocompact` no meio da sessão cai na mesma regra, corretamente
+- O trigger é `threshold_<N>pct_used` e o marcador leva `threshold = N`. `stop-hook.ps1` e `save-context.ps1` tratam os dois como texto livre — não criem lista fixa de nomes
+- Os rótulos `ATN`/`WARN`/`CRIT` e o gradiente da barra continuam em 70/85/95 **fixos de propósito**: são display, não gatilho de save
 - Em reinstall, o state file é deletado → todos os thresholds disparam do zero
 - Ao disparar, faz **duas** coisas: roda `save-context.ps1` em background (snapshot de git garantido) e escreve `.claude/pending-context-save.json` com `{pct, threshold, trigger, createdAt}` — é esse marcador que faz o `stop-hook.ps1` obrigar Claude a escrever a prosa. Ver "Quem escreve o CONTEXT.md" abaixo.
 - Se o marcador continuar em disco por mais de 1h (turno nunca terminou), a próxima invocação do statusline o apaga — evita um alerta disparar fora de contexto muito depois.
@@ -136,15 +141,37 @@ Espelho do 5h, com nomes próprios para nada colidir:
 - `resetStr` é `dd/MM HH:mm` (não só `HH:mm`): o reset semanal fica dias à frente, só a hora não diz nada
 - O `reason` do `stop-hook.ps1` **não** pergunta sobre agendar reinício — não faz sentido agendar algo para daqui a dias. Ele avisa quando a janela renova e deixa o usuário decidir como distribuir o trabalho
 
-### Cálculo de porcentagem
+### Cálculo de porcentagem (a decisão central da v3.8)
+
+**O problema**: o payload do statusLine só traz `context_window.context_window_size`, a janela **máxima do modelo** (1M em Fable/Opus). O Claude Code compacta muito antes — em modelos 1M nativos, `auto` = 400K — e não expõe esse ponto ao status line. Medindo contra 1M, a barra mostrava `/1000k` e 70% = 700k nunca chegava: o save por threshold estava morto em sessões 1M.
+
+**A solução**: o denominador é o **gatilho de compactação**. 100% na barra = a compactação roda agora.
 
 ```
-calcPct = ceil((total_input_tokens + total_output_tokens + cache_creation_input_tokens + cache_read_input_tokens) / budget_tokens × 100)
-apiPct  = used_percentage  (campo do payload, calculado internamente pelo Claude Code)
+W       = janela de autocompact (resolvida abaixo), limitada a context_window_size
+gatilho = W − autocompact_buffer_tokens          (default 33000)
+calcPct = ceil((total_input_tokens + total_output_tokens) / gatilho × 100)
+apiPct  = ceil(tokens do Claude Code / gatilho × 100)
+          tokens do Claude Code = current_usage.input_tokens + cache_creation_input_tokens + cache_read_input_tokens,
+          ou, sem current_usage, used_percentage × context_window_size / 100
 pct     = Max(calcPct, apiPct)
 ```
 
-`budget_tokens` vem de `context_window.context_window_size` no payload — **dinâmico, não fixo**. Varia por modelo/sessão (ex: 200k em modelos padrão, 1M em sessões com contexto estendido como Sonnet 5 long-context). Nunca assuma 200k ao interpretar o pct exibido — sempre confira `context_window_size` do payload real (`dump-statusline.ps1`) antes de comparar tokens consumidos com a porcentagem da barra. Claude Code compacta antes de esgotar o budget; `used_percentage` reflete o budget efetivo — tomamos o maior dos dois (`calcPct`, `apiPct`) para nunca subestimar o uso real. Antes da v3.2, apenas `calcPct` era usado, o que gerava disparidade de ~15pp.
+Resolução de `W` (`Resolve-CompactTrigger`, a cada invocação — é o que faz um `/autocompact` no meio da sessão aparecer no refresh seguinte):
+
+1. `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, se válido
+2. Settings, do escopo mais forte ao mais fraco: managed (`%ProgramFiles%\ClaudeCode\managed-settings.json`), `<projeto>/.claude/settings.local.json`, `<projeto>/.claude/settings.json`, user (`$CLAUDE_CONFIG_DIR` ou `~/.claude`)`/settings.json`. Em cada arquivo, `modelSettings[<model.id>].autoCompactWindow` (id exato, depois sem sufixo `[...]`) vence `autoCompactWindow`. **O primeiro arquivo com valor vence**, inclusive `"auto"`
+3. Nada, ou `auto`: `400000` se `context_window_size ≥ 1000000`, senão `context_window_size`
+4. `autoCompactEnabled: false` (mesma ordem): gatilho = `context_window_size`, sem folga
+
+Valores aceitos (`ConvertTo-WindowTokens`): número, `500k`/`1M`, `100`–`1000` = milhares, `auto`. Abaixo de 100000 ou não numérico conta como não definido. Arquivo de settings malformado é pulado — a barra nunca quebra por isso.
+
+`total_input_tokens` já inclui os tokens de cache (verificado por dump) — não some os campos `cache_*` por cima.
+
+**Limitações conhecidas**:
+- A folga de 33K é observada (400K → ~367K, 1M → ~967K), não documentada. Por isso é config (`autocompact_buffer_tokens`), e vale para todo modelo: errar para baixo dispara o save mais cedo, nunca tarde. A barra pode passar de 100%; isso não é bug
+- `--autocompact` (flag de linha de comando) não é lido: exigiria inspecionar o processo pai a cada refresh
+- `CLAUDE_MONITOR_MANAGED_SETTINGS` (caminho completo do arquivo managed) existe só para a suíte: o Windows reseta `ProgramFiles` em todo processo filho, então não dá para redirecioná-lo num teste
 
 ### Resolução de paths
 
@@ -164,9 +191,10 @@ O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra.
 Campos disponíveis: `show_repo`, `show_branch`, `show_context`, `show_5h`, `show_reset`, `show_week`, `show_cost`, `show_model`.
 
 Campos de feature (não são de display, mas moram no mesmo arquivo):
-- `save_on_context_threshold` (bool, default `true`) — liga/desliga o save de `CONTEXT.md` em 70/85/95%. O estado dos thresholds continua sendo rastreado; só o spawn do `save-context.ps1` e o marcador deixam de acontecer
+- `save_on_context_threshold` (bool, default `true`) — liga/desliga o save de `CONTEXT.md` nos thresholds de contexto. O estado dos thresholds continua sendo rastreado; só o spawn do `save-context.ps1` e o marcador deixam de acontecer
 - `save_on_5h_threshold` (bool, default `true`) e `rate_limit_5h_threshold_pct` (int, default `96`) — alerta de rate limit 5h
 - `save_on_weekly_threshold` (bool, default `true`) e `rate_limit_weekly_threshold_pct` (int, default `96`) — alerta de rate limit semanal
+- `context_thresholds_pct` (lista de 1 a 3 inteiros, default `[70, 85, 95]`) e `autocompact_buffer_tokens` (int, default `33000`) — **chaves do usuário**: o instalador só acrescenta se faltarem e nunca regrava, como os `show_*`
 
 **As três chaves `save_on_*` pertencem ao modo de instalação**, não ao usuário: o instalador as regrava a cada execução (`true` no modo completo, `false` no monitor-only). Motivo: um projeto monitor-only não tem `save-context.ps1` nem Stop hook, então um `save_on_*` ligado ali faria o statusline spawnar um script inexistente e deixar marcadores que ninguém consome. E o caminho inverso (monitor-only → completo) precisa religar tudo sem o usuário lembrar de editar o JSON. Se o usuário desligar um `save_on_*` à mão, reinstalar liga de volta — está documentado no README.
 
@@ -197,7 +225,7 @@ Quando `save-context.ps1` conclui, escreve `.claude/save-done.txt` com o horári
 **Solução adotada**: divisão de responsabilidade entre dois hooks via arquivos-ponte.
 
 1. `statusline-monitor.ps1` (tem os dados) detecta a condição e escreve um marcador em `.claude/`:
-   - `pending-context-save.json` quando cruza 70/85/95% da janela de contexto
+   - `pending-context-save.json` quando cruza um threshold de contexto (`context_thresholds_pct`)
    - `pending-5h-alert.json` quando `pct5h >= rate_limit_5h_threshold_pct`
 2. `stop-hook.ps1` (é lido pelo modelo) roda no fim de cada turno — exatamente o momento em que Claude tentaria devolver o controle ao usuário. Consome os marcadores que existirem, apaga cada um, e responde:
    ```json
@@ -219,7 +247,8 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 1. Edite o hook relevante em `.claude/hooks/`
 2. **Se a mudança for permanente**, replique no instalador (`install-v3.ps1` e/ou `install-v3.sh`)
 3. Para testar o status bar manualmente, use `dump-statusline.ps1` para ver o payload real
-4. Para testar o threshold, edite temporariamente `threshold-state.json` para forçar um threshold a disparar
+4. Para testar o threshold, edite temporariamente `threshold-state.json` (`firedPct`, `lastPct`) para forçar um threshold a disparar
+4b. Para ver o denominador mudar sem mexer em settings: num shell, `$env:CLAUDE_CODE_AUTO_COMPACT_WINDOW = '300k'` e pipe de um payload para uma **cópia** do hook em diretório temporário — deve mostrar `/267k`. Não rode o hook do repo: ele grava o `threshold-state.json` da sua sessão real
 5. Para testar o alerta de 5h isolado (sem esperar o rate limit real chegar em 96%): crie manualmente `.claude/pending-5h-alert.json` com `{"pct5h":97,"threshold":96,"resetsAt":0,"resetStr":"HH:MM"}` e rode `.claude\hooks\stop-hook.ps1` — deve imprimir o JSON `{"decision":"block","reason":"..."}` e apagar o arquivo
 6. Para testar o save de contexto isolado: crie `.claude/pending-context-save.json` com `{"pct":86,"threshold":85,"trigger":"threshold_85pct_used","createdAt":0}` e rode `.claude\hooks\stop-hook.ps1` — mesmo comportamento, com o `reason` mandando reescrever o CONTEXT.md
 6b. Para o alerta semanal: `.claude/pending-weekly-alert.json` com `{"pctWeek":97,"threshold":96,"resetsAt":0,"resetStr":"02/10 14:30"}` — o `reason` fala em "janela semanal" e não menciona reinício
@@ -232,10 +261,11 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 ```
 
-131 testes em 5 arquivos. Regras dos testes:
+179 testes em 6 arquivos. Regras dos testes:
 - `Invoke-Installer.Tests.ps1` compara os hooks gerados pelo instalador com os de `.claude/hooks/` (`statusline-monitor.ps1` e `stop-hook.ps1`). Se você editar um hook e esquecer o instalador (ou vice-versa), esse teste falha — é a rede de segurança da regra "edite os dois".
 - `tests/helpers/New-TestPayload.ps1` monta o payload — mantenha os nomes de campo iguais aos do payload real (`context_window_size`, não `budget_tokens`). Divergência aqui faz todo teste de porcentagem passar a ver budget 0 e falhar em bloco.
 - Os testes que executam `statusline-monitor.ps1` ou `stop-hook.ps1` copiam o script para um `.claude/hooks/` temporário com `monitor-config.json` próprio. Nunca rode o script do repo real numa asserção: `$PSScriptRoot` faria ele ler a config da máquina do dev (ex: `show_cost: false`), escrever `threshold-state.json` no projeto e consumir marcadores de verdade.
+- Todo teste que executa `statusline-monitor.ps1` isola a resolução do autocompact: `CLAUDE_CONFIG_DIR` e `CLAUDE_MONITOR_MANAGED_SETTINGS` apontando para caminhos temporários e `CLAUDE_CODE_AUTO_COMPACT_WINDOW` removida do ambiente do processo filho. Sem isso, o `~/.claude/settings.json` do dev (ex: `autoCompactWindow: 500000`) muda o denominador de todo teste. Fixtures antigos (payload 200K) usam `autocompact_buffer_tokens: 0` para continuar medindo contra 200000 — **inclusive `Describe`s que reescrevem o `monitor-config.json`**
 - Pester 5 rejeita `BeforeEach` no container raiz de um `.Tests.ps1`. Defina um helper no `BeforeAll` e chame `BeforeEach { Helper }` dentro de cada `Describe` (ver `Invoke-StopHook.Tests.ps1`).
 - Testes de threshold precisam apagar `threshold-state.json` **e** `pending-context-save.json` no `BeforeEach`: os dois carregam estado entre testes e um `Describe` anterior que chegou a 95% deixa todos os thresholds marcados como disparados.
 
@@ -269,6 +299,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 - Não adicione lógica pesada no status bar — ele é chamado a cada mensagem e atrasos são perceptíveis
 - Não commite `threshold-state.json`, `context-saves.log`, `pending-5h-alert.json`, `pending-weekly-alert.json` ou `pending-context-save.json` — estão no `.gitignore`
 - Não transforme os `save_on_*` em "preservados no reinstall" como os `show_*` — eles pertencem ao modo de instalação (ver "Configuração de display"). Quem quiser desligar uma feature sem reinstalar edita o JSON; quem reinstala escolhe o modo
+- Não volte a medir a barra ou os thresholds contra `context_window_size`. É a janela máxima do modelo, não o ponto onde a sessão compacta; em modelos 1M isso mata o save por threshold (ver "Cálculo de porcentagem")
+- Não amarre os rótulos `ATN`/`WARN`/`CRIT` a `context_thresholds_pct` — com 1 threshold não há como mapear 3 rótulos, e foi decisão explícita mantê-los fixos
 - Não faça o `stop-hook.ps1` calcular pct sozinho — ele não tem `context_window` nem `rate_limits` no payload; ele só consome os marcadores que o `statusline-monitor.ps1` escreveu
 - **Não volte a gerar as seções de prosa do `CONTEXT.md` dentro do script.** Já foi tentado até a v3.5 e é o bug que a v3.6 conserta: o script não vê a conversa, então o resultado é sempre `[placeholder]` — e, com `-Force`, destruindo o que Claude tinha escrito. Se precisar de mais conteúdo no arquivo, mude o `reason` do `stop-hook.ps1`, não o template do script.
 - Não mude os nomes das seções em só um dos lados (`save-context.ps1` / `save-context.sh` / `.claude/commands/save-context.md`) — o preserve casa por nome, e divergência faz a prosa ser perdida silenciosamente no próximo save

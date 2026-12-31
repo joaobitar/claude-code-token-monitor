@@ -7,13 +7,14 @@ Sistema de monitoramento de tokens para Claude Code CLI com save-context automá
 ## Funcionalidades
 
 **Barra de status em tempo real**
-- Porcentagem de uso da janela de contexto, alinhada ao indicador interno do Claude Code
+- Porcentagem de uso do contexto medida contra o ponto em que o Claude Code **compacta a sessão**, não contra a janela máxima do modelo: 100% na barra = a compactação roda agora
 - Barra de progresso colorida: verde → amarelo → vermelho
 - Uso de rate limit nas últimas 5h e na semana, horário de reset, custo e modelo
 
 **Save-context automático — com conteúdo real, não placeholders**
-- Dispara em 70%, 85% e 95% de uso da janela de contexto
+- Dispara em 70%, 85% e 95% por default — você escolhe de 1 a 3 pontos em `context_thresholds_pct` (ex.: `[90, 95, 97]`, ou só `[93]`)
 - Se o uso pular de 60% para 87%, dispara apenas em 85% (evita duplicatas)
+- Depois de uma compactação os thresholds rearmam, então a segunda compactação da sessão também tem save
 - Ao disparar, **o próprio Claude reescreve o `CONTEXT.md`** com o estado real da sessão: o que foi feito, o que ficou pela metade, as decisões e o porquê. Um script não consegue fazer isso — ele não vê a conversa
 - Nada sobrescreve um `CONTEXT.md` bom com um vazio: as seções já preenchidas são preservadas nos saves seguintes
 - Antes de compactação automática de sessão (pre-compact hook)
@@ -30,10 +31,13 @@ Sistema de monitoramento de tokens para Claude Code CLI com save-context automá
 - O instalador pergunta se você quer os hooks de `CONTEXT.md`. Respondendo não (ou passando `-NoHooks` / `--no-hooks`), só a barra de status é instalada — útil em projetos onde você quer ver os números sem a máquina de save-context
 
 **Porcentagem precisa**
-- Usa `Max(calcPct, apiPct)`:
-  - `calcPct = ceil((input + output + cache_write + cache_read) / budget_tokens × 100)`
-  - `apiPct = used_percentage` do payload (calculado pelo próprio Claude Code)
-- `budget_tokens` representa o context window completo, mas o Claude Code compacta antes de esgotá-lo; `used_percentage` reflete o budget efetivo — tomamos o maior dos dois para nunca subestimar
+- O denominador é o **gatilho de compactação**: a janela de autocompact do Claude Code menos uma folga (`autocompact_buffer_tokens`, default 33000). O payload do status line só traz a janela máxima do modelo (`context_window_size`, 1M em Fable/Opus), e o Claude Code compacta muito antes — em modelos 1M, `auto` = 400K. Medir contra 1M deixava a barra em `/1000k` e os thresholds inalcançáveis
+- A janela de autocompact é resolvida a cada refresh, na mesma ordem do Claude Code: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` → managed settings → `.claude/settings.local.json` → `.claude/settings.json` → `~/.claude/settings.json`. Em cada arquivo, `modelSettings.<model id>.autoCompactWindow` (o que `/autocompact` grava) vence o `autoCompactWindow` geral. Sem valor, ou com `auto`: 400K em modelos 1M, a janela inteira nos demais. `autoCompactEnabled: false` = janela inteira, sem folga
+- Um `/autocompact` no meio da sessão aparece na barra no refresh seguinte
+- Usa `Max(calcPct, apiPct)`, os dois sobre o gatilho:
+  - `calcPct = ceil((total_input_tokens + total_output_tokens) / gatilho × 100)`
+  - `apiPct` = contagem do próprio Claude Code (`current_usage`, ou `used_percentage` reescalado da janela máxima para o gatilho)
+- Limitação: a flag `--autocompact` da linha de comando não é visível para o status line. Use `/autocompact`, settings ou a variável de ambiente
 
 **Sem dependências extras**
 - Windows: PowerShell 5.1+ (nativo)
@@ -97,8 +101,8 @@ seu-projeto/
 │   ├── commands/
 │   │   └── save-context.md         ← Slash command /save-context
 │   └── hooks/
-│       ├── statusline-monitor.ps1  ← Status bar + threshold check 70/85/95 + 5h + semanal (Windows)
-│       ├── statusline-monitor.sh   ← Status bar + threshold check 70/85/95 + 5h + semanal (Unix)
+│       ├── statusline-monitor.ps1  ← Status bar + thresholds de contexto + 5h + semanal (Windows)
+│       ├── statusline-monitor.sh   ← Status bar + thresholds de contexto + 5h + semanal (Unix)
 │       ├── save-context.ps1/.sh    ← Snapshot de git + preserve das seções de prosa
 │       ├── pre-compact.ps1/.sh     ← Hook pré-compactação
 │       └── stop-hook.ps1/.sh       ← Faz Claude escrever o CONTEXT.md / relaia os alertas de rate limit
@@ -109,14 +113,14 @@ seu-projeto/
 ## Display
 
 ```
-token_monitor (master) | ATN [##########----------] 73% (146k/200k) | 5h: 45%  reset 14:30 | Week: 12% | $0.042 | Claude Sonnet 4.6
+token_monitor (master) | ATN [###############-----] 73% (340k/467k) | 5h: 45%  reset 14:30 | Week: 12% | $0.042 | Claude Sonnet 4.6
 ```
 
 | Campo | Chave config | Descrição |
 |-------|-------------|-----------|
 | `repo` | `show_repo` | Nome do repositório git |
 | `(branch)` | `show_branch` | Branch atual |
-| `FREE/OK/ATN/WARN/CRIT [bar] pct% (usados/total)` | `show_context` | Nível de alerta, barra, % da janela de contexto e tokens usados/tamanho da janela |
+| `FREE/OK/ATN/WARN/CRIT [bar] pct% (usados/total)` | `show_context` | Nível de alerta, barra, % até a compactação e tokens usados/gatilho de compactação |
 | `5h: X%` | `show_5h` | Uso do rate limit de 5h |
 | `reset HH:MM` | `show_reset` | Horário de reset do rate limit |
 | `Week: X%` | `show_week` | Uso do rate limit semanal |
@@ -143,17 +147,21 @@ O arquivo `.claude/monitor-config.json` controla quais campos aparecem na barra 
   "save_on_5h_threshold":            true,
   "rate_limit_5h_threshold_pct":     96,
   "save_on_weekly_threshold":        true,
-  "rate_limit_weekly_threshold_pct": 96
+  "rate_limit_weekly_threshold_pct": 96,
+  "autocompact_buffer_tokens":       33000,
+  "context_thresholds_pct":          [70, 85, 95]
 }
 ```
 
 | Chave | Efeito |
 |---|---|
-| `save_on_context_threshold` | Liga/desliga o save de `CONTEXT.md` em 70/85/95% de contexto |
+| `save_on_context_threshold` | Liga/desliga o save de `CONTEXT.md` nos thresholds de contexto |
+| `context_thresholds_pct` | Em quais porcentagens o save de contexto dispara: de 1 a 3 inteiros entre 1 e 100, ex. `[90, 95, 97]` ou `[93]` (um número solto também vale). Valores inválidos são ignorados; com mais de 3, ficam os 3 maiores; sem nenhum válido, vale `[70, 85, 95]` |
+| `autocompact_buffer_tokens` | Folga entre a janela de autocompact e o ponto em que a compactação realmente roda (default `33000`). Se a barra passar de 100% sem compactar, diminua; se compactar antes de 100%, aumente |
 | `save_on_5h_threshold` / `rate_limit_5h_threshold_pct` | Liga/desliga o alerta de 5h e define o percentual |
 | `save_on_weekly_threshold` / `rate_limit_weekly_threshold_pct` | Liga/desliga o alerta semanal e define o percentual |
 
-Basta editar o arquivo e salvar — a mudança entra em vigor na próxima mensagem, sem reiniciar o Claude Code. Reinstalar não sobrescreve os campos de display; os três `save_on_*` são regravados de acordo com o modo escolhido (`true` na instalação completa, `false` no monitor-only) — se você desligou um deles à mão, reinstalar liga de volta.
+Basta editar o arquivo e salvar — a mudança entra em vigor na próxima mensagem, sem reiniciar o Claude Code. Reinstalar não sobrescreve os campos de display nem `context_thresholds_pct` / `autocompact_buffer_tokens`; os três `save_on_*` são regravados de acordo com o modo escolhido (`true` na instalação completa, `false` no monitor-only) — se você desligou um deles à mão, reinstalar liga de volta.
 
 Quando um save é acionado, uma linha extra aparece acima da barra:
 
@@ -203,17 +211,19 @@ Ao cruzar um threshold, o statusline deixa um marcador (`.claude/pending-context
 
 O estado dos thresholds é persistido em `.claude/threshold-state.json`. A cada mensagem:
 
-1. Calcula `pct = Max(calcPct, apiPct)`
-2. Verifica se algum threshold novo foi ultrapassado (≥ não apenas =)
-3. Dispara o threshold mais alto atingido e marca os menores como feitos
-4. Se `pct` volta abaixo de 5% após ter sido > 20%, considera nova sessão e reseta o estado
+1. Calcula `pct = Max(calcPct, apiPct)` contra o gatilho de compactação
+2. Lê os thresholds de `context_thresholds_pct` (default `70, 85, 95`)
+3. Pega o threshold mais alto que `pct` já alcançou (≥). Se ele for maior que `firedPct` — o maior threshold já disparado neste ciclo — dispara e grava `firedPct`
+4. Zera `firedPct` (rearma tudo) em dois casos: nova sessão (`pct` abaixo de 5% após ter sido > 20%) ou compactação (`pct` cai para mais de 20 pontos abaixo do menor threshold, vindo de cima dele — com o default, de ≥ 70% para < 50%)
 
 **Exemplo de pulo de boundary:**
 ```
 lastPct=65%  →  pct=87%
 → Dispara threshold_85pct_used
-→ Marca t85=true e t70=true (70% não dispara separadamente)
+→ Grava firedPct=85 (70% não dispara separadamente)
 ```
+
+Os rótulos `ATN` / `WARN` / `CRIT` e as cores da barra continuam em 70/85/95 fixos: são display, não gatilho de save.
 
 ---
 
@@ -282,7 +292,7 @@ Os colchetes acima são só o esqueleto. Ao cruzar um threshold, é Claude quem 
 
 Os títulos de seção são em inglês de propósito: o modo preserve casa por nome exato para saber o que manter. Se você renomear uma seção, o texto dela é perdido no save seguinte.
 
-Triggers possíveis: `threshold_70pct_used`, `threshold_85pct_used`, `threshold_95pct_used`, `threshold_5h_ratelimit`, `threshold_weekly_ratelimit`, `pre_compact`, `manual`.
+Triggers possíveis: `threshold_<N>pct_used` (`N` = threshold de contexto que disparou, ex. `threshold_85pct_used`), `threshold_5h_ratelimit`, `threshold_weekly_ratelimit`, `pre_compact`, `manual`.
 
 ---
 
@@ -323,16 +333,23 @@ Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: cr
 - O instalador oferece adicionar essa linha (passo 7) e pergunta antes. Se você recusou, adicione manualmente
 
 **Porcentagem diferente do indicador interno do Claude Code**
-- A partir da v3.2, o monitor usa `Max(calcPct, used_percentage)` para nunca subestimar
-- Se ainda houver discrepância, execute o dump-statusline para ver os campos do payload
+- É esperado desde a v3.8: o indicador do Claude Code mede contra a janela máxima do modelo; o monitor mede contra o ponto de compactação, que vem antes
+- Se ainda houver dúvida, execute o dump-statusline para ver os campos do payload
+
+**A barra passa de 100% e nada compacta (ou compacta antes de 100%)**
+- A folga entre a janela de autocompact e o gatilho real não é documentada pelo Claude Code; o default de 33000 vem de observação. Ajuste `autocompact_buffer_tokens` em `monitor-config.json`
+- Se você iniciou o Claude Code com `--autocompact`, o status line não enxerga a flag — configure por `/autocompact` ou settings
+- Com `autoCompactEnabled: false`, 100% é o limite duro do modelo
 
 **Alerta de 5h / semanal não dispara**
 - Confirme `save_on_5h_threshold: true` (ou `save_on_weekly_threshold: true`) em `monitor-config.json` — uma instalação monitor-only grava os três `save_on_*` como `false`
 - Confirme que `rate_limit_5h_threshold_pct` / `rate_limit_weekly_threshold_pct` está de fato abaixo do uso atual
 - Se já disparou nesta janela, `threshold-state.json` tem `t5h: true` / `tWeek: true` — só rearma quando o horário de reset muda
 
-**Save de contexto não dispara em 70/85/95%**
+**Save de contexto não dispara nos thresholds**
 - Confirme `save_on_context_threshold: true` em `monitor-config.json`; reinstalar em modo completo liga de volta
+- Confira `context_thresholds_pct`: valores fora de 1–100 são ignorados
+- Se já disparou neste ciclo, `threshold-state.json` tem `firedPct` igual ao threshold — só rearma em nova sessão ou depois de uma compactação
 
 **Reinstalar / atualizar**
 ```powershell

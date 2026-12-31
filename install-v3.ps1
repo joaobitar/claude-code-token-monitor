@@ -1,6 +1,6 @@
 ﻿# Claude Code Token Monitor - Install v3
 # - Budget: 200k tokens
-# - Thresholds: 70%, 85%, 95% used (saves CONTEXT.md at each)
+# - Thresholds: 70%, 85%, 95% of the auto-compact trigger by default, configurable (saves CONTEXT.md at each)
 # - Status line: tokens used, 5h window stats, weekly stats
 # - Installs /save-context slash command locally
 # - Pre-compact hook saves before compaction
@@ -39,7 +39,7 @@ $nonInteractive = @([Environment]::GetCommandLineArgs() | Where-Object { $_ -mat
 if (-not $NoHooks -and -not $nonInteractive -and -not $NoClaudeMdPrompt) {
     try {
         Write-Host "The monitor can run as a status bar only, or also install the CONTEXT.md hooks" -ForegroundColor Gray
-        Write-Host "(auto-save at 70/85/95% context, PreCompact, Stop, /save-context, rate-limit alerts)." -ForegroundColor Gray
+        Write-Host "(auto-save at the context thresholds, PreCompact, Stop, /save-context, rate-limit alerts)." -ForegroundColor Gray
         $answer = Read-Host "Install the CONTEXT.md hooks? [Y/n]"
         if ($answer -match '^(n|no|nao)$') { $InstallHooks = $false }
         Write-Host ""
@@ -1197,7 +1197,7 @@ Write-Host "Status bar format:"
 Write-Host "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 Write-Host ""
 if ($InstallHooks) {
-Write-Host "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
+Write-Host "Thresholds: at 70%, 85%, 95% of context used (context_thresholds_pct in monitor-config.json), Claude is asked (via the Stop hook)"
 Write-Host "            to rewrite CONTEXT.md with the real session state, not placeholders."
 Write-Host "Rate-limit alerts: 5h and weekly, default 96% (rate_limit_5h_threshold_pct /"
 Write-Host "                   rate_limit_weekly_threshold_pct in monitor-config.json)"
