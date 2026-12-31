@@ -244,6 +244,50 @@ cost        = float(cost_d.get("total_cost_usd", 0))
 model       = model_d.get("display_name", "Claude")
 project_dir = ws.get("project_dir", ws.get("current_dir", d.get("cwd", "")))
 
+# "claude-haiku-5-5" -> "Haiku 5.5", "haiku" -> "Haiku", "claude-opus-4-6[1m]" -> "Opus 4.6"
+def model_label(value):
+    words, nums = [], []
+    for p in re.sub(r"\[.*\]$", "", re.sub(r"^claude-", "", value)).split("-"):
+        if not p or re.fullmatch(r"\d{8}", p): continue   # 8 digits = release date
+        (nums if p.isdigit() else words).append(p)
+    name = " ".join(words)
+    if name: name = name[0].upper() + name[1:]
+    return " ".join(x for x in (name, ".".join(nums)) if x)
+
+# Models of the subagents still running in this session, as " + Haiku 5.5 + 2x Opus 5.6".
+# The payload only describes the main session. Each subagent writes
+# <transcript minus .jsonl>/subagents/agent-<id>.meta.json with its model, and gets
+# finished=true there when it ends. That layout is Claude Code internals, not a
+# documented contract - so any surprise here means "no suffix", never a broken bar.
+def subagent_suffix(transcript_path):
+    try:
+        if not transcript_path: return ""
+        sub_dir = os.path.join(re.sub(r"\.jsonl$", "", transcript_path), "subagents")
+        if not os.path.isdir(sub_dir): return ""
+        with os.scandir(sub_dir) as it:
+            times = {e.name: e.stat().st_mtime for e in it if e.name.startswith("agent-") and e.is_file()}
+        # An interrupted subagent never gets finished=true, so one that has not written
+        # for 15 minutes counts as gone. Timestamps first: old metas are never parsed.
+        import time
+        cutoff = time.time() - 15 * 60
+        counts = {}
+        for name, mtime in times.items():
+            if not name.endswith(".meta.json"): continue
+            if times.get(name[:-len(".meta.json")] + ".jsonl", mtime) < cutoff: continue
+            try:
+                with open(os.path.join(sub_dir, name), encoding="utf-8-sig") as f: m = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(m, dict) or m.get("finished") is True or not isinstance(m.get("model"), str): continue
+            label = model_label(m["model"])
+            if label: counts[label] = counts.get(label, 0) + 1
+        if not counts: return ""
+        return " + " + " + ".join(f"{counts[n]}x {n}" if counts[n] > 1 else n for n in sorted(counts))
+    except Exception:
+        return ""
+
+model = str(model) + subagent_suffix(str(d.get("transcript_path") or ""))
+
 # -- monitor-config.json keys this block needs --
 # 1 to 3 whole percentages (1-100), ascending; of more than 3 the highest win.
 # Anything unusable falls back to 70/85/95.
@@ -487,6 +531,7 @@ elif command -v jq &>/dev/null; then
     API_PCT=${API_PCT%.*}
     PCT=$(( CALC_PCT > API_PCT ? CALC_PCT : API_PCT ))
     COST=$(echo "$raw"  | jq -r '.cost.total_cost_usd // 0')
+    # shortcut: no subagent models without python3, port subagent_suffix to jq if jq-only installs matter
     MODEL=$(echo "$raw" | jq -r '.model.display_name // "Claude"')
     PCT_5H=$(echo "$raw"   | jq -r '.rate_limits.five_hour.used_percentage // 0')
     PCT_WEEK=$(echo "$raw" | jq -r '.rate_limits.seven_day.used_percentage // 0')
