@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code Token Monitor - Install v3 (Unix)
 # - Budget: 200k tokens
-# - Thresholds: 70%, 85%, 95% used (saves CONTEXT.md at each)
+# - Thresholds: 70%, 85%, 95% of the auto-compact trigger by default, configurable (saves CONTEXT.md at each)
 # - Status line: tokens used, 5h window stats, weekly stats
 # - Installs /save-context slash command locally
 # - Pre-compact hook saves before compaction
@@ -41,7 +41,7 @@ if [ "$NO_HOOKS" = true ]; then
     INSTALL_HOOKS=false
 elif [ -t 0 ]; then
     echo "The monitor can run as a status bar only, or also install the CONTEXT.md hooks"
-    echo "(auto-save at 70/85/95% context, PreCompact, Stop, /save-context, rate-limit alerts)."
+    echo "(auto-save at the context thresholds, PreCompact, Stop, /save-context, rate-limit alerts)."
     printf "Install the CONTEXT.md hooks? [Y/n] "
     read -r ANSWER || ANSWER=""    # Ctrl-D under set -e must not abort the install
     case "$ANSWER" in
@@ -151,7 +151,9 @@ if [ ! -f "$CFG_FILE_INSTALL" ]; then
   "save_on_5h_threshold":            $SAVE_FLAG,
   "rate_limit_5h_threshold_pct":     96,
   "save_on_weekly_threshold":        $SAVE_FLAG,
-  "rate_limit_weekly_threshold_pct": 96
+  "rate_limit_weekly_threshold_pct": 96,
+  "autocompact_buffer_tokens":       33000,
+  "context_thresholds_pct":          [70, 85, 95]
 }
 CFG_EOF
     echo "[OK] .claude/monitor-config.json created with defaults"
@@ -167,6 +169,7 @@ defaults = {
     "save_on_context_threshold": mode_flag,
     "save_on_5h_threshold": mode_flag, "rate_limit_5h_threshold_pct": 96,
     "save_on_weekly_threshold": mode_flag, "rate_limit_weekly_threshold_pct": 96,
+    "autocompact_buffer_tokens": 33000, "context_thresholds_pct": [70, 85, 95],
 }
 mode_keys = ["save_on_context_threshold", "save_on_5h_threshold", "save_on_weekly_threshold"]
 try:
@@ -228,7 +231,7 @@ try:
 except Exception:
     sys.exit(0)
 
-import math
+import math, os, re
 cw      = d.get("context_window", {})
 rl      = d.get("rate_limits", {})
 fh      = rl.get("five_hour", {})
@@ -237,20 +240,118 @@ ws      = d.get("workspace", {})
 cost_d  = d.get("cost", {})
 model_d = d.get("model", {})
 
-# context_window_size is the correct field name (not budget_tokens).
-# total_input_tokens already includes cache tokens - do not add cache fields again.
-# We take Max(calcPct, used_percentage) to never underestimate vs Claude Code's own counter.
-budget      = int(cw.get("context_window_size", 0))
-tok_in      = int(cw.get("total_input_tokens", 0))
-tok_out     = int(cw.get("total_output_tokens", 0))
-tokens_used = tok_in + tok_out
-api_pct     = int(cw.get("used_percentage", 0))
-calc_pct    = math.ceil(tokens_used * 100.0 / budget) if budget > 0 else 0
-pct = max(calc_pct, api_pct)
-
 cost        = float(cost_d.get("total_cost_usd", 0))
 model       = model_d.get("display_name", "Claude")
 project_dir = ws.get("project_dir", ws.get("current_dir", d.get("cwd", "")))
+
+# -- monitor-config.json keys this block needs --
+# 1 to 3 whole percentages (1-100), ascending; of more than 3 the highest win.
+# Anything unusable falls back to 70/85/95.
+def threshold_list(value):
+    out = set()
+    for x in (value if isinstance(value, list) else [value]):
+        if x is None or isinstance(x, bool): continue
+        if isinstance(x, float) and x.is_integer(): x = int(x)
+        try: n = int(str(x))
+        except ValueError: continue
+        if 1 <= n <= 100: out.add(n)
+    return sorted(out)[-3:] or [70, 85, 95]
+
+buffer_tokens = 33000
+thresholds    = [70, 85, 95]
+try:
+    with open(os.path.join(project_dir, ".claude", "monitor-config.json"), encoding="utf-8-sig") as f:
+        mc = json.load(f)
+    if mc.get("autocompact_buffer_tokens") is not None: buffer_tokens = int(mc["autocompact_buffer_tokens"])
+    if mc.get("context_thresholds_pct") is not None:    thresholds = threshold_list(mc["context_thresholds_pct"])
+except Exception:
+    pass
+
+# -- Auto-compact trigger --
+# The payload only carries the model's full window (context_window_size). Claude Code
+# compacts earlier, at its auto-compact window minus a margin, and does not expose
+# that window to the status line - so it is resolved here the way Claude Code does:
+# env var, then managed / project-local / project / user settings.
+
+# "auto", a token count, or None. Accepts 500000, "500k", "1M", and a bare 100-1000 (thousands).
+def window_tokens(value):
+    if value is None or isinstance(value, bool): return None
+    s = str(value).strip()
+    if s.lower() == "auto": return "auto"
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)$", s)
+    if not m: return None
+    n = float(m.group(1)); suffix = m.group(2).lower()
+    if suffix == "k":   n *= 1000
+    elif suffix == "m": n *= 1000000
+    elif 100 <= n <= 1000: n *= 1000
+    return int(n) if n >= 100000 else None
+
+# Strongest scope first
+def settings_files(project_dir):
+    # CLAUDE_MONITOR_MANAGED_SETTINGS: same override the PowerShell hook has, for tests
+    managed = os.environ.get("CLAUDE_MONITOR_MANAGED_SETTINGS")
+    if not managed:
+        if sys.platform == "darwin":
+            managed = "/Library/Application Support/ClaudeCode/managed-settings.json"
+        elif sys.platform in ("win32", "cygwin", "msys"):
+            managed = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "ClaudeCode", "managed-settings.json")
+        else:
+            managed = "/etc/claude-code/managed-settings.json"
+    user_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    return [managed,
+            os.path.join(project_dir, ".claude", "settings.local.json"),
+            os.path.join(project_dir, ".claude", "settings.json"),
+            os.path.join(user_dir, "settings.json")]
+
+# Tokens at which auto-compaction runs; 0 when the model window is unknown.
+def resolve_trigger(model_id, model_window, buffer, files):
+    if model_window <= 0: return 0
+    window  = window_tokens(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    enabled = None
+    # modelSettings is keyed by model id; a "[1m]" style suffix may or may not be part of the key
+    ids = [i for i in dict.fromkeys([model_id, re.sub(r"\[.*\]$", "", model_id)]) if i]
+    for path in files:
+        if window is not None and enabled is not None: break
+        try:
+            with open(path, encoding="utf-8-sig") as f: st = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(st, dict): continue
+        if enabled is None and isinstance(st.get("autoCompactEnabled"), bool): enabled = st["autoCompactEnabled"]
+        # First file with a value wins, "auto" included; per-model beats top-level inside a file
+        ms = st.get("modelSettings") if isinstance(st.get("modelSettings"), dict) else {}
+        for i in ids:
+            if window is None and isinstance(ms.get(i), dict): window = window_tokens(ms[i].get("autoCompactWindow"))
+        if window is None: window = window_tokens(st.get("autoCompactWindow"))
+    # Auto-compaction off: the only limit left is the model window itself
+    if enabled is False: return model_window
+    if window is None or window == "auto": window = 400000 if model_window >= 1000000 else model_window
+    trigger = min(window, model_window) - buffer
+    return trigger if trigger > 0 else model_window
+
+# context_window_size is the correct field name (not budget_tokens).
+# total_input_tokens already includes cache tokens - do not add cache fields again.
+# The denominator is the auto-compact trigger, not context_window_size: 100% means
+# "compaction runs now". We take the max of our own count and Claude Code's
+# (current_usage, or used_percentage rescaled to the trigger) to never underestimate.
+budget      = int(cw.get("context_window_size") or 0)
+tok_in      = int(cw.get("total_input_tokens") or 0)
+tok_out     = int(cw.get("total_output_tokens") or 0)
+tokens_used = tok_in + tok_out
+
+trigger_tokens = resolve_trigger(str(model_d.get("id") or ""), budget, buffer_tokens, settings_files(project_dir))
+
+api_pct  = int(cw.get("used_percentage") or 0)
+calc_pct = 0
+if trigger_tokens > 0:
+    cu = cw.get("current_usage")
+    if isinstance(cu, dict):
+        api_tokens = sum(int(cu.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    else:
+        api_tokens = api_pct * budget / 100.0
+    api_pct  = math.ceil(api_tokens  * 100.0 / trigger_tokens)
+    calc_pct = math.ceil(tokens_used * 100.0 / trigger_tokens)
+pct = max(calc_pct, api_pct)
 
 pct_5h   = int(fh.get("used_percentage", 0))
 pct_week = int(sd.get("used_percentage", 0))
@@ -278,14 +379,14 @@ def fmt(t):
     if t >= 1000:    return f"{t//1000}k"
     return str(t)
 
-# Budget always in k (e.g. 200k, 1000k) so the used/total pair reads on one scale
+# Always in k (e.g. 167k, 467k) so the used/total pair reads on one scale
 def fmt_budget(t):
     if t >= 1000: return f"{t//1000}k"
     return str(t)
 
 tok_str = fmt(tokens_used)
-if budget > 0:
-    tok_str = f"{tok_str}/{fmt_budget(budget)}"
+if trigger_tokens > 0:
+    tok_str = f"{tok_str}/{fmt_budget(trigger_tokens)}"
 
 # String fields go through shlex.quote: eval'd by bash below, and real values
 # (e.g. model display names like "Claude Sonnet 5") contain spaces that would
@@ -303,21 +404,85 @@ print(f"RESET_STR={shlex.quote(reset_str)}")
 print(f"RESETS_AT_WK={resets_at_wk}")
 print(f"RESET_STR_WK={shlex.quote(reset_str_wk)}")
 print(f"TOK_STR={shlex.quote(tok_str)}")
+print(f"THRESHOLDS={shlex.quote(' '.join(str(t) for t in thresholds))}")
 PY
     )"
 elif command -v jq &>/dev/null; then
     BUDGET=$(echo "$raw" | jq -r '.context_window.context_window_size // 0')
     TOKENS_USED=$(echo "$raw" | jq -r '(.context_window.total_input_tokens // 0) + (.context_window.total_output_tokens // 0)')
     API_PCT=$(echo "$raw" | jq -r '.context_window.used_percentage // 0')
-    if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
-        CALC_PCT=$(awk "BEGIN { x=$TOKENS_USED*100.0/$BUDGET; i=int(x); printf \"%d\", (x>i)?i+1:i }")
-    else
-        CALC_PCT=0
+    MODEL_ID=$(echo "$raw" | jq -r '.model.id // ""')
+    PROJECT_DIR=$(echo "$raw" | jq -r '.workspace.project_dir // .workspace.current_dir // .cwd // ""')
+
+    # Same rules as the python path above, in jq + awk.
+    BUFFER=33000; THRESHOLDS_RAW=""
+    if [ -f "$PROJECT_DIR/.claude/monitor-config.json" ]; then
+        BUFFER=$(jq -r '.autocompact_buffer_tokens // 33000' "$PROJECT_DIR/.claude/monitor-config.json" 2>/dev/null || echo 33000)
+        THRESHOLDS_RAW=$(jq -r '.context_thresholds_pct | if type=="array" then .[] else . end | tostring' "$PROJECT_DIR/.claude/monitor-config.json" 2>/dev/null)
+    fi
+    # Up to 3 whole percentages (1-100), ascending, highest kept; default when none is usable
+    THRESHOLDS=$(printf '%s\n' "$THRESHOLDS_RAW" | grep -E '^[0-9]+$' | awk '$1 >= 1 && $1 <= 100' | sort -n -u | tail -3 | tr '\n' ' ')
+
+    # Prints "auto", a token count, or nothing
+    window_tokens() {
+        awk -v v="$1" 'BEGIN {
+            v = tolower(v); gsub(/^[ \t]+|[ \t]+$/, "", v)
+            if (v == "auto") { print "auto"; exit }
+            if (v !~ /^[0-9]+(\.[0-9]+)?[ \t]*[km]?$/) exit
+            n = v + 0
+            if (v ~ /k$/) n *= 1000; else if (v ~ /m$/) n *= 1000000; else if (n >= 100 && n <= 1000) n *= 1000
+            if (n >= 100000) printf "%d\n", n
+        }'
+    }
+
+    # $1 model id, $2 model window, $3 buffer -> tokens at which auto-compaction runs
+    resolve_trigger_jq() {
+        local window enabled="" f v e managed
+        [ "${2:-0}" -gt 0 ] 2>/dev/null || { echo 0; return; }
+        window=$(window_tokens "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}")
+        case "$(uname -s)" in
+            Darwin)               managed="/Library/Application Support/ClaudeCode/managed-settings.json" ;;
+            MINGW*|MSYS*|CYGWIN*) managed="${PROGRAMFILES:-C:/Program Files}/ClaudeCode/managed-settings.json" ;;
+            *)                    managed="/etc/claude-code/managed-settings.json" ;;
+        esac
+        managed="${CLAUDE_MONITOR_MANAGED_SETTINGS:-$managed}"
+        # Strongest scope first; the first file with a value wins, "auto" included
+        for f in "$managed" "$PROJECT_DIR/.claude/settings.local.json" "$PROJECT_DIR/.claude/settings.json" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"; do
+            [ -n "$window" ] && [ -n "$enabled" ] && break
+            [ -f "$f" ] || continue
+            if [ -z "$enabled" ]; then
+                e=$(jq -r 'if (.autoCompactEnabled | type) == "boolean" then .autoCompactEnabled else empty end' "$f" 2>/dev/null)
+                [ -n "$e" ] && enabled="$e"
+            fi
+            if [ -z "$window" ]; then
+                # per-model (exact id, then id without a "[1m]" style suffix) before top-level
+                while IFS= read -r v; do
+                    [ -z "$window" ] && window=$(window_tokens "$v")
+                done < <(jq -r --arg m "$1" '(.modelSettings[$m].autoCompactWindow?, .modelSettings[($m | sub("\\[.*\\]$"; ""))].autoCompactWindow?, .autoCompactWindow?) | select(. != null) | tostring' "$f" 2>/dev/null)
+            fi
+        done
+        # Auto-compaction off: the only limit left is the model window itself
+        if [ "$enabled" = "false" ]; then echo "$2"; return; fi
+        if [ -z "$window" ] || [ "$window" = "auto" ]; then
+            if [ "$2" -ge 1000000 ]; then window=400000; else window=$2; fi
+        fi
+        [ "$window" -gt "$2" ] && window=$2
+        local t=$(( window - $3 ))
+        [ "$t" -le 0 ] && t=$2
+        echo "$t"
+    }
+
+    TRIGGER_TOKENS=$(resolve_trigger_jq "$MODEL_ID" "${BUDGET:-0}" "${BUFFER:-33000}")
+    CALC_PCT=0
+    if [ "${TRIGGER_TOKENS:-0}" -gt 0 ] 2>/dev/null; then
+        # Claude Code's own count: current_usage when present, else used_percentage of the full window
+        API_TOKENS=$(echo "$raw" | jq -r --argjson p "${API_PCT:-0}" --argjson b "$BUDGET" 'if (.context_window.current_usage | type) == "object" then (.context_window.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) else ($p * $b / 100) end')
+        CALC_PCT=$(awk "BEGIN { x=$TOKENS_USED*100.0/$TRIGGER_TOKENS; i=int(x); printf \"%d\", (x>i)?i+1:i }")
+        API_PCT=$(awk "BEGIN { x=$API_TOKENS*100.0/$TRIGGER_TOKENS; i=int(x); printf \"%d\", (x>i)?i+1:i }")
     fi
     PCT=$(( CALC_PCT > API_PCT ? CALC_PCT : API_PCT ))
     COST=$(echo "$raw"  | jq -r '.cost.total_cost_usd // 0')
     MODEL=$(echo "$raw" | jq -r '.model.display_name // "Claude"')
-    PROJECT_DIR=$(echo "$raw" | jq -r '.workspace.project_dir // .workspace.current_dir // .cwd // ""')
     PCT_5H=$(echo "$raw"   | jq -r '.rate_limits.five_hour.used_percentage // 0')
     PCT_WEEK=$(echo "$raw" | jq -r '.rate_limits.seven_day.used_percentage // 0')
     RESETS_AT=$(echo "$raw" | jq -r '.rate_limits.five_hour.resets_at // 0')
@@ -325,8 +490,8 @@ elif command -v jq &>/dev/null; then
     RESETS_AT_WK=$(echo "$raw" | jq -r '.rate_limits.seven_day.resets_at // 0')
     # Weekly reset is days away, so it carries the date too
     RESET_STR_WK=$(date -d "@$RESETS_AT_WK" +"%d/%m %H:%M" 2>/dev/null || date -r "$RESETS_AT_WK" +"%d/%m %H:%M" 2>/dev/null || echo "?")
-    if [ "${BUDGET:-0}" -gt 0 ] 2>/dev/null; then
-        TOK_STR="${TOKENS_USED}/${BUDGET}"
+    if [ "${TRIGGER_TOKENS:-0}" -gt 0 ] 2>/dev/null; then
+        TOK_STR="${TOKENS_USED}/${TRIGGER_TOKENS}"
     else
         TOK_STR="${TOKENS_USED}"
     fi
@@ -341,18 +506,18 @@ CLAUDE_DIR="$PROJECT_DIR/.claude"
 STATE_FILE="$CLAUDE_DIR/threshold-state.json"
 CFG_FILE="$CLAUDE_DIR/monitor-config.json"
 HOOKS_DIR_LOCAL="$CLAUDE_DIR/hooks"
-t70=false; t85=false; t95=false; last_pct=0; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
+# fired_pct = highest context threshold already fired in this cycle (0 = none)
+fired_pct=0; last_pct=0; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
 if [ -f "$STATE_FILE" ] && command -v python3 &>/dev/null; then
-    read -r t70 t85 t95 last_pct t5h last_5h_resets_at tweek last_week_resets_at <<< "$(python3 - "$STATE_FILE" <<'PY'
+    read -r fired_pct last_pct t5h last_5h_resets_at tweek last_week_resets_at <<< "$(python3 - "$STATE_FILE" <<'PY'
 import sys, json
 try:
     with open(sys.argv[1]) as f: s = json.load(f)
-    print(str(s.get("t70","false")).lower(), str(s.get("t85","false")).lower(),
-          str(s.get("t95","false")).lower(), int(s.get("lastPct",0)),
+    print(int(s.get("firedPct",0)), int(s.get("lastPct",0)),
           str(s.get("t5h","false")).lower(), int(s.get("last5hResetsAt",0)),
           str(s.get("tWeek","false")).lower(), int(s.get("lastWeekResetsAt",0)))
 except Exception:
-    print("false false false 0 false 0 false 0")
+    print("0 0 false 0 false 0")
 PY
     )"
 fi
@@ -378,13 +543,21 @@ PY
     )"
 fi
 
-is_new=false
-[ "$last_pct" -gt 20 ] && [ "$PCT" -lt 5 ] && is_new=true && t70=false && t85=false && t95=false
+THRESHOLDS=${THRESHOLDS:-70 85 95}
+min_threshold=${THRESHOLDS%% *}
+is_reset=false
+[ "$last_pct" -gt 20 ] && [ "$PCT" -lt 5 ] && is_reset=true
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
+[ "$last_pct" -ge "$min_threshold" ] && [ "$PCT" -lt $(( min_threshold - 20 )) ] && is_reset=true
+[ "$is_reset" = "true" ] && fired_pct=0
 
-TRIGGER=""
-if   [ "$PCT" -ge 95 ] && [ "$t95" = "false" ]; then t95=true; t85=true; t70=true; TRIGGER="threshold_95pct_used"
-elif [ "$PCT" -ge 85 ] && [ "$t85" = "false" ]; then           t85=true; t70=true; TRIGGER="threshold_85pct_used"
-elif [ "$PCT" -ge 70 ] && [ "$t70" = "false" ]; then                     t70=true; TRIGGER="threshold_70pct_used"
+# Fire the highest newly-crossed threshold only: a jump across several boundaries
+# (e.g. 60% -> 87% over 70 and 85) yields one save, not one per boundary
+TRIGGER=""; crossed=0
+for t in $THRESHOLDS; do [ "$PCT" -ge "$t" ] && crossed=$t; done
+if [ "$crossed" -gt "$fired_pct" ]; then
+    fired_pct=$crossed
+    TRIGGER="threshold_${crossed}pct_used"
 fi
 
 # A new 5h window is detected by resets_at changing; that's what re-arms t5h,
@@ -412,7 +585,7 @@ if [ "$save_on_week" = "true" ] && [ "${PCT_WEEK:-0}" -ge "$threshold_week" ] 2>
     TRIGGER_WEEK=true
 fi
 
-# save_on_context_threshold=false (monitor-only install): the 70/85/95 state is
+# save_on_context_threshold=false (monitor-only install): the threshold state is
 # still tracked, but nothing is spawned and no marker is dropped. Same when
 # save-context.sh itself is absent, whatever a hand-edited config says.
 [ "$save_on_ctx" = "true" ] || TRIGGER=""
@@ -424,9 +597,7 @@ if command -v python3 &>/dev/null; then
     python3 -c "
 import json, os
 s = {
-    't70': $( [ "$t70" = "true" ] && echo 'True' || echo 'False' ),
-    't85': $( [ "$t85" = "true" ] && echo 'True' || echo 'False' ),
-    't95': $( [ "$t95" = "true" ] && echo 'True' || echo 'False' ),
+    'firedPct': $fired_pct,
     'lastPct': $PCT,
     't5h': $( [ "$t5h" = "true" ] && echo 'True' || echo 'False' ),
     'last5hResetsAt': $last_5h_resets_at,
@@ -447,15 +618,10 @@ if [ -n "$TRIGGER" ]; then
     # has no access to the conversation. statusline stdout is terminal-only and
     # invisible to the model, so leave a marker for stop-hook.sh - the one hook
     # whose stdout Claude Code feeds back - to turn into a decision:block.
-    case "$TRIGGER" in
-        threshold_95pct_used) THRESHOLD_PCT=95 ;;
-        threshold_85pct_used) THRESHOLD_PCT=85 ;;
-        *)                    THRESHOLD_PCT=70 ;;
-    esac
     if command -v python3 &>/dev/null; then
         python3 -c "
 import json, time
-p = {'pct': $PCT, 'threshold': $THRESHOLD_PCT, 'trigger': '$TRIGGER', 'createdAt': int(time.time())}
+p = {'pct': $PCT, 'threshold': $crossed, 'trigger': '$TRIGGER', 'createdAt': int(time.time())}
 with open('$CLAUDE_DIR/pending-context-save.json', 'w') as f: json.dump(p, f)
 " 2>/dev/null || true
     fi
@@ -1011,7 +1177,7 @@ saved_at: [timestamp ISO]
 # Context -- [nome do projeto]
 
 > Saved at: [timestamp ISO]
-> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
+> Trigger: [manual | threshold_<N>pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
 
 ## Git Log (last 15)
 [saída de git log --oneline -15, dentro de bloco de código]
@@ -1270,7 +1436,7 @@ echo "Status bar format:"
 echo "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 echo ""
 if [ "$INSTALL_HOOKS" = true ]; then
-echo "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
+echo "Thresholds: at 70%, 85%, 95% of context used (context_thresholds_pct in monitor-config.json), Claude is asked (via the Stop hook)"
 echo "            to rewrite CONTEXT.md with the real session state, not placeholders."
 echo "Rate-limit alerts: 5h and weekly, default 96% (rate_limit_5h_threshold_pct /"
 echo "                   rate_limit_weekly_threshold_pct in monitor-config.json)"
