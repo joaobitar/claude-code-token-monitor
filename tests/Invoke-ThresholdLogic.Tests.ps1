@@ -42,6 +42,17 @@ BeforeAll {
 
     $Script:StateFile = Join-Path $Script:TmpClaude "threshold-state.json"
 
+    # Only the buffer key: every other key keeps its default (save_on_* on), and with
+    # buffer 0 and no Claude settings a 200K payload resolves to a 200000 trigger.
+    @{ autocompact_buffer_tokens = 0 } | ConvertTo-Json |
+        Out-File (Join-Path $Script:TmpClaude "monitor-config.json") -Encoding UTF8 -Force
+
+    # Keep the developer's ~/.claude/settings.json, managed settings and shell env
+    # out of the auto-compact resolution.
+    $Script:IsoUserDir = Join-Path $Script:TmpBase "user-claude"
+    $Script:IsoPfDir   = Join-Path $Script:TmpBase "pf"
+    New-Item -ItemType Directory -Path $Script:IsoUserDir, $Script:IsoPfDir -Force | Out-Null
+
     # Helper: write a state file, run the monitor with given pct, return resulting state
     function Invoke-MonitorWithState {
         param(
@@ -71,6 +82,9 @@ BeforeAll {
         $psi.RedirectStandardInput  = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError  = $true
+        $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $Script:IsoUserDir
+        $psi.EnvironmentVariables['CLAUDE_MONITOR_MANAGED_SETTINGS'] = (Join-Path $Script:IsoPfDir 'managed-settings.json')
+        $psi.EnvironmentVariables.Remove('CLAUDE_CODE_AUTO_COMPACT_WINDOW')
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         $proc.StandardInput.WriteLine($json)

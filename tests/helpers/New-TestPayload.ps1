@@ -12,27 +12,35 @@ function New-TestPayload {
         [long]$ResetsAtWeek     = 0,
         [double]$TotalCostUsd   = 0,
         [string]$ModelName      = "Claude Sonnet 4.6",
+        [string]$ModelId        = "",
+        [hashtable]$CurrentUsage = $null,
         [string]$ProjectDir     = ""
     )
 
     # context_window_size is the field the hooks read (not budget_tokens).
     # The cache_* fields exist in the real payload but are NOT summed by the hooks:
     # total_input_tokens already includes them.
+    $cw = @{
+        context_window_size          = $BudgetTokens
+        total_input_tokens           = $InputTokens
+        total_output_tokens          = $OutputTokens
+        cache_creation_input_tokens  = $CacheWriteTokens
+        cache_read_input_tokens      = $CacheReadTokens
+        used_percentage              = $UsedPercentage
+    }
+    # The real payload nests the current context's token counts here
+    if ($CurrentUsage) { $cw.current_usage = $CurrentUsage }
+
+    # model.id is what modelSettings in Claude Code's settings is keyed by
+    $modelObj = @{ display_name = $ModelName }
+    if ($ModelId) { $modelObj.id = $ModelId }
+
     return @{
-        context_window = @{
-            context_window_size          = $BudgetTokens
-            total_input_tokens           = $InputTokens
-            total_output_tokens          = $OutputTokens
-            cache_creation_input_tokens  = $CacheWriteTokens
-            cache_read_input_tokens      = $CacheReadTokens
-            used_percentage              = $UsedPercentage
-        }
+        context_window = $cw
         cost = @{
             total_cost_usd = $TotalCostUsd
         }
-        model = @{
-            display_name = $ModelName
-        }
+        model = $modelObj
         rate_limits = @{
             five_hour = @{
                 used_percentage = $Pct5h

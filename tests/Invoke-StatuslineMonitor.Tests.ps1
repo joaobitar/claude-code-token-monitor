@@ -26,12 +26,22 @@ BeforeAll {
     Copy-Item -Path $RealScript -Destination $Script:ScriptPath
     Copy-Item -Path (Join-Path $ProjectRoot ".claude\hooks\save-context.ps1") -Destination $TmpHooks
 
-    # Every display field on, so assertions test the script, not a local config
+    # Every display field on, so assertions test the script, not a local config.
+    # autocompact_buffer_tokens=0 and no Claude settings: a 200K payload resolves to a
+    # 200000 trigger, so these tests keep measuring against context_window_size.
     @{
         show_repo = $true; show_branch = $true; show_context = $true; show_5h = $true
         show_reset = $true; show_week = $true; show_cost = $true; show_model = $true
         save_on_5h_threshold = $false; rate_limit_5h_threshold_pct = 96
+        autocompact_buffer_tokens = 0
     } | ConvertTo-Json | Out-File (Join-Path $Script:TmpClaude "monitor-config.json") -Encoding UTF8 -Force
+
+    # The script reads Claude Code's own settings (user dir, managed dir, env var) to
+    # find the auto-compact window. Point all of them at empty temp dirs so the
+    # developer's ~/.claude/settings.json or shell env cannot change what we see.
+    $Script:IsoUserDir = Join-Path $Script:TmpBase "user-claude"
+    $Script:IsoPfDir   = Join-Path $Script:TmpBase "pf"
+    New-Item -ItemType Directory -Path $Script:IsoUserDir, $Script:IsoPfDir -Force | Out-Null
 
     # Helper: pipe JSON string to the script and capture stdout (ANSI stripped)
     function Invoke-StatuslineMonitor {
@@ -44,6 +54,9 @@ BeforeAll {
         $psi.RedirectStandardInput  = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError  = $true
+        $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR'] = $Script:IsoUserDir
+        $psi.EnvironmentVariables['CLAUDE_MONITOR_MANAGED_SETTINGS'] = (Join-Path $Script:IsoPfDir 'managed-settings.json')
+        $psi.EnvironmentVariables.Remove('CLAUDE_CODE_AUTO_COMPACT_WINDOW')
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         $proc.StandardInput.WriteLine($Json)
@@ -108,11 +121,21 @@ Describe "statusline-monitor.ps1 - token counter format" {
         $out | Should -Match '\(146k/200k\)'
     }
 
-    It "formats a 1M window as 1000k, keeping both sides on the same scale" {
+    It "on a 1M model shows the auto-compact window (400k), not 1000k" {
+        # auto on a 1M model is 400K; this fixture's buffer is 0
         $payload = New-TestPayload -BudgetTokens 1000000 -InputTokens 140000 -OutputTokens 4000
         $json    = $payload | ConvertTo-Json -Depth 5
         $out     = Invoke-StatuslineMonitor -Json $json
-        $out | Should -Match '\(144k/1000k\)'
+        $out | Should -Match '\(144k/400k\)'
+    }
+
+    It "ignores CLAUDE_CODE_AUTO_COMPACT_WINDOW from the developer's shell" {
+        $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW = '150k'
+        try {
+            $payload = New-TestPayload -BudgetTokens 200000 -InputTokens 126000 -OutputTokens 20000
+            $out     = Invoke-StatuslineMonitor -Json ($payload | ConvertTo-Json -Depth 5)
+            $out | Should -Match '\(146k/200k\)'
+        } finally { Remove-Item Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW -ErrorAction SilentlyContinue }
     }
 
     It "omits the window size when the payload has no context_window_size" {
@@ -356,6 +379,7 @@ Describe "statusline-monitor.ps1 - weekly rate-limit marker" {
             show_reset = $true; show_week = $true; show_cost = $true; show_model = $true
             save_on_5h_threshold = $false; rate_limit_5h_threshold_pct = 96
             save_on_weekly_threshold = $true; rate_limit_weekly_threshold_pct = 96
+            autocompact_buffer_tokens = 0
         } | ConvertTo-Json | Out-File $Script:CfgFile -Encoding UTF8 -Force
         $Script:WeekMarker = Join-Path $Script:TmpClaude "pending-weekly-alert.json"
         $Script:WeekReset  = [long][DateTimeOffset]::UtcNow.AddDays(3).ToUnixTimeSeconds()

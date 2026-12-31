@@ -10,18 +10,119 @@ $reset = "$e[0m"
 $bold  = "$e[1m"
 $dim   = "$e[2m"
 
+# -- Paths --
+# Use $PSScriptRoot (absolute) so paths are reliable regardless of cwd or payload content
+$hooksDir    = $PSScriptRoot                     # .claude/hooks/
+$claudeDir   = Split-Path $PSScriptRoot -Parent  # .claude/
+$projectRoot = Split-Path $claudeDir -Parent     # project root
+
+# -- Display config (also holds the save_on_* feature flags) --
+$cfgFile = Join-Path $claudeDir "monitor-config.json"
+$cfg = @{
+    show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true
+    save_on_context_threshold=$true
+    save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
+    save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
+    autocompact_buffer_tokens=33000
+}
+if (Test-Path $cfgFile) {
+    try {
+        $c = Get-Content $cfgFile -Raw | ConvertFrom-Json
+        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_context_threshold','save_on_5h_threshold','save_on_weekly_threshold')) {
+            if ($null -ne $c.$k) { $cfg[$k] = [bool]$c.$k }
+        }
+        if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
+        if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
+        if ($null -ne $c.autocompact_buffer_tokens)       { $cfg['autocompact_buffer_tokens']       = [int]$c.autocompact_buffer_tokens }
+    } catch {}
+}
+
+# -- Auto-compact trigger --
+# The payload only carries the model's full window (context_window_size). Claude Code
+# compacts earlier, at its auto-compact window minus a margin, and does not expose
+# that window to the status line - so it is resolved here the way Claude Code does:
+# env var, then managed / project-local / project / user settings.
+
+# 'auto', a token count, or $null. Accepts 500000, "500k", "1M", and a bare 100-1000 (thousands).
+function ConvertTo-WindowTokens($Value) {
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    $s = ([string]$Value).Trim()
+    if ($s -ieq 'auto') { return 'auto' }
+    if ($s -notmatch '^(\d+(?:\.\d+)?)\s*([kKmM]?)$') { return $null }
+    $n = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
+    switch ($Matches[2].ToLower()) {
+        'k'     { $n *= 1000 }
+        'm'     { $n *= 1000000 }
+        default { if ($n -ge 100 -and $n -le 1000) { $n *= 1000 } }
+    }
+    if ($n -lt 100000) { return $null }
+    return [long]$n
+}
+
+# Strongest scope first
+function Get-ClaudeSettingsFiles([string]$ProjectRoot) {
+    $userDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".claude" }
+    # Windows resets ProgramFiles in every child process, so the managed path cannot be
+    # redirected through it; CLAUDE_MONITOR_MANAGED_SETTINGS lets the test suite do that.
+    $managed = if ($env:CLAUDE_MONITOR_MANAGED_SETTINGS) { $env:CLAUDE_MONITOR_MANAGED_SETTINGS } else { Join-Path $env:ProgramFiles "ClaudeCode\managed-settings.json" }
+    return @(
+        $managed,
+        (Join-Path $ProjectRoot ".claude\settings.local.json"),
+        (Join-Path $ProjectRoot ".claude\settings.json"),
+        (Join-Path $userDir "settings.json")
+    )
+}
+
+# Tokens at which auto-compaction runs; 0 when the model window is unknown.
+function Resolve-CompactTrigger([string]$ModelId, [long]$ModelWindow, [long]$BufferTokens, [string[]]$SettingsFiles) {
+    if ($ModelWindow -le 0) { return 0 }
+    $window  = ConvertTo-WindowTokens $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    $enabled = $null
+    # modelSettings is keyed by model id; a "[1m]" style suffix may or may not be part of the key
+    $ids = @($ModelId, ($ModelId -replace '\[.*\]$', '')) | Where-Object { $_ } | Select-Object -Unique
+    foreach ($f in $SettingsFiles) {
+        if ($null -ne $window -and $null -ne $enabled) { break }
+        $s = $null
+        try { if (Test-Path $f) { $s = Get-Content $f -Raw | ConvertFrom-Json } } catch {}
+        if ($null -eq $s) { continue }
+        if ($null -eq $enabled -and $s.autoCompactEnabled -is [bool]) { $enabled = $s.autoCompactEnabled }
+        # First file with a value wins, "auto" included; per-model beats top-level inside a file
+        foreach ($id in $ids) {
+            if ($null -eq $window -and $s.modelSettings) { $window = ConvertTo-WindowTokens $s.modelSettings.$id.autoCompactWindow }
+        }
+        if ($null -eq $window) { $window = ConvertTo-WindowTokens $s.autoCompactWindow }
+    }
+    # Auto-compaction off: the only limit left is the model window itself
+    if ($enabled -eq $false) { return $ModelWindow }
+    if ($null -eq $window -or $window -is [string]) { $window = if ($ModelWindow -ge 1000000) { 400000 } else { $ModelWindow } }
+    $trigger = [Math]::Min([long]$window, $ModelWindow) - $BufferTokens
+    if ($trigger -le 0) { return $ModelWindow }
+    return $trigger
+}
+
 # -- Context window (current session) --
 # total_input_tokens already includes cache tokens (verified via payload dump).
 # context_window_size is the correct field name (not budget_tokens).
-# We take Max(calcPct, used_percentage) to never underestimate vs Claude Code's own counter.
+# The denominator is the auto-compact trigger, not context_window_size: 100% means
+# "compaction runs now". We take the Max of our own count and Claude Code's
+# (current_usage, or used_percentage rescaled to the trigger) to never underestimate.
 $budgetTokens = if ($null -ne $json.context_window.context_window_size) { [long]$json.context_window.context_window_size } else { 0 }
 $tokInput     = if ($null -ne $json.context_window.total_input_tokens)  { [long]$json.context_window.total_input_tokens }  else { 0 }
 $tokOutput    = if ($null -ne $json.context_window.total_output_tokens) { [long]$json.context_window.total_output_tokens } else { 0 }
 $tokensUsed   = $tokInput + $tokOutput
 
+$modelId       = if ($json.model.id) { [string]$json.model.id } else { "" }
+$triggerTokens = Resolve-CompactTrigger $modelId $budgetTokens $cfg.autocompact_buffer_tokens (Get-ClaudeSettingsFiles $projectRoot)
+
 $apiPct  = if ($null -ne $json.context_window.used_percentage) { [int]$json.context_window.used_percentage } else { 0 }
-$calcPct = if ($budgetTokens -gt 0) { [int][math]::Ceiling($tokensUsed * 100.0 / $budgetTokens) } else { 0 }
-$pct     = [Math]::Max($calcPct, $apiPct)
+$calcPct = 0
+if ($triggerTokens -gt 0) {
+    $cu = $json.context_window.current_usage
+    $apiTokens = if ($null -ne $cu) { [long]$cu.input_tokens + [long]$cu.cache_creation_input_tokens + [long]$cu.cache_read_input_tokens } else { $apiPct * $budgetTokens / 100.0 }
+    $apiPct  = [int][math]::Ceiling($apiTokens  * 100.0 / $triggerTokens)
+    $calcPct = [int][math]::Ceiling($tokensUsed * 100.0 / $triggerTokens)
+}
+$pct = [Math]::Max($calcPct, $apiPct)
 
 $cost  = if ($null -ne $json.cost.total_cost_usd) { $json.cost.total_cost_usd } else { 0 }
 $model = if ($json.model.display_name) { $json.model.display_name } else { "Claude" }
@@ -52,37 +153,12 @@ if ($projectDir -and (Test-Path "$projectDir\.git")) {
     } catch {}
 }
 
-# -- Threshold check (save-context at 70/85/95%, plus the 5h rate-limit alert) --
-# Use $PSScriptRoot (absolute) so paths are reliable regardless of cwd or payload content
-$hooksDir    = $PSScriptRoot                     # .claude/hooks/
-$claudeDir   = Split-Path $PSScriptRoot -Parent  # .claude/
-$projectRoot = Split-Path $claudeDir -Parent     # project root
-
 $saveDoneFile = Join-Path $claudeDir "save-done.txt"
 $saveNotify = @()
 if (Test-Path $saveDoneFile) {
     try {
         $saveNotify += "CONTEXT.md saved at " + (Get-Content $saveDoneFile -Raw).Trim()
         Remove-Item $saveDoneFile -Force -ErrorAction SilentlyContinue
-    } catch {}
-}
-
-# -- Display config (also holds the save_on_* feature flags) --
-$cfgFile = Join-Path $claudeDir "monitor-config.json"
-$cfg = @{
-    show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true
-    save_on_context_threshold=$true
-    save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
-    save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
-}
-if (Test-Path $cfgFile) {
-    try {
-        $c = Get-Content $cfgFile -Raw | ConvertFrom-Json
-        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_context_threshold','save_on_5h_threshold','save_on_weekly_threshold')) {
-            if ($null -ne $c.$k) { $cfg[$k] = [bool]$c.$k }
-        }
-        if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
-        if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
     } catch {}
 }
 
@@ -244,7 +320,7 @@ function Format-Tokens($t) {
     return "$t"
 }
 
-# Budget always in k (e.g. 200k, 1000k) so the used/total pair reads on one scale
+# Always in k (e.g. 167k, 467k) so the used/total pair reads on one scale
 function Format-Budget($t) {
     if ($t -ge 1000) { return "$([int]($t/1000))k" }
     return "$t"
@@ -276,7 +352,7 @@ $alert = if ($pct -ge 95) { "$e[31mCRIT$reset" } `
 # "$1,234" for 1.234 USD on pt-BR. The amount is USD, so the separator is a dot.
 $costStr = '$' + ([double]$cost).ToString("F3", [System.Globalization.CultureInfo]::InvariantCulture)
 $tokStr  = Format-Tokens $tokensUsed
-if ($budgetTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $budgetTokens)" }
+if ($triggerTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $triggerTokens)" }
 
 $parts = @()
 if ($cfg.show_repo    -and $repo)   { $parts += "${bold}$e[33m${repo}$reset" }
