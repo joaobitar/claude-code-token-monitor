@@ -1,15 +1,16 @@
 ﻿---
 trigger: manual
-saved_at: 2026-12-31T14:38:04Z
+saved_at: 2026-12-31T14:52:49Z
 ---
 
 # Context -- token_monitor
 
-> Saved at: 2026-12-31T14:38:04Z
+> Saved at: 2026-12-31T14:52:49Z
 > Trigger: manual
 
 ## Git Log (last 15)
 ```
+afb3bb9 docs: v3.8 ÔÇö context measured against the auto-compact trigger, configurable thresholds
 8b64fa0 feat(sh): auto-compact trigger, configurable thresholds and re-arm in the bash installer
 d52ca1a feat: configurable context thresholds, re-armed after a compaction
 27998d7 feat: measure context against Claude Code's auto-compact trigger
@@ -24,40 +25,50 @@ e9dcb67 fix: repair test suite and cover the used/total token counter (v3.5)
 ce6dc0c chore: drop accidentally committed worktree gitlink, ignore .claude/worktrees/
 269ec1b feat: show context window size alongside tokens used in status bar
 26c0941 corre├º├úo de bugs
-81d3c25 feat: v3.4 ÔÇö configurable 5h rate-limit alert via Stop hook
 ```
 
 ## Pending Changes
 ```
- .claude/settings.json |  8 +++----
- CLAUDE.md             | 66 ++++++++++++++++++++++++++++++++++++++-------------
- CONTEXT.md            | 41 +++++++++++++++++++-------------
- README.md             | 61 ++++++++++++++++++++++++++++++-----------------
- install-v3.ps1        |  6 ++---
- tests/README.md       | 12 ++++++++--
- 6 files changed, 130 insertions(+), 64 deletions(-)
+ .claude/hooks/statusline-monitor.ps1     | 22 +++++++++++++++------
+ .claude/settings.json                    |  8 ++++----
+ CLAUDE.md                                | 11 +++++++----
+ CONTEXT.md                               |  6 ++++--
+ README.md                                |  4 ++--
+ install-v3.ps1                           | 22 +++++++++++++++------
+ install-v3.sh                            | 34 +++++++++++++++++++++-----------
+ tests/Invoke-AutocompactWindow.Tests.ps1 |  9 +++++----
+ tests/Invoke-ThresholdLogic.Tests.ps1    | 24 +++++++++++++++++++++-
+ tests/README.md                          |  2 +-
+ tests/helpers/New-TestPayload.ps1        |  6 +++++-
+ 11 files changed, 105 insertions(+), 43 deletions(-)
 ```
 
 ## Git Status
 ```
  M .claude/hooks/post-worktree-sync.ps1
  M .claude/hooks/pre-compact.ps1
+ M .claude/hooks/statusline-monitor.ps1
  M .claude/settings.json
  M CLAUDE.md
  M CONTEXT.md
  M README.md
  M install-v3.ps1
+ M install-v3.sh
+ M tests/Invoke-AutocompactWindow.Tests.ps1
+ M tests/Invoke-ThresholdLogic.Tests.ps1
  M tests/README.md
+ M tests/helpers/New-TestPayload.ps1
 ```
 
 ## Current Status
 
-v3.8 implementada na branch `feat/v3.8-autocompact-window` (não mergeada, não pushada). Suíte: 179/179.
+v3.8 implementada na branch `feat/v3.8-autocompact-window` (não mergeada, não pushada). Suíte: 181/181.
 
 1. **Barra e thresholds medidos contra o gatilho de compactação** (`27998d7`): o denominador deixou de ser `context_window_size` (janela máxima do modelo, `/1000k` em Fable/Opus) e passou a ser a janela de autocompact do Claude Code menos `autocompact_buffer_tokens` (default 33000). Com `autoCompactWindow: 500000` no Fable a barra mostra `/467k`. A janela é resolvida a cada refresh: env var → managed → project-local → project → user settings, per-model antes do geral.
 2. **Thresholds de contexto configuráveis** (`d52ca1a`): `context_thresholds_pct` no `monitor-config.json`, 1 a 3 inteiros de 1 a 100, default `[70, 85, 95]`. Estado virou um inteiro `firedPct` (no lugar de `t70`/`t85`/`t95`), trigger virou `threshold_<N>pct_used`, e os thresholds rearmam depois de uma compactação (`lastPct ≥ min` e `pct < min − 20`).
 3. **Mesma lógica no `install-v3.sh`** (`8b64fa0`): caminho python validado à mão; fallback jq escrito mas não exercitado.
 4. Docs: README, CLAUDE.md, tests/README.md.
+5. **Correções da revisão final**: o rearme pós-compactação só vale dentro da mesma sessão (`session_id` gravado no state) — duas sessões no mesmo projeto rearmavam uma à outra; e `used_percentage` deixou de ser reescalado (desde o Claude Code 2.1.336 ele já é relativo à janela de autocompact). Suíte: 181/181.
 
 ## In Progress
 
@@ -93,8 +104,9 @@ v3.8 implementada na branch `feat/v3.8-autocompact-window` (não mergeada, não 
 
 - Fallback jq do `statusline-monitor.sh` (resolução do gatilho, thresholds) nunca rodou: `jq` não está instalado na máquina de desenvolvimento.
 - A flag `--autocompact` da linha de comando não é visível para o status line; só `/autocompact`, settings e a variável de ambiente.
+- Menores da revisão final, adiados: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` é interpretada com as regras das settings (na doc, um número solto na env var são tokens, com piso de 100k); um valor inválido em outra chave numérica do `monitor-config.json` faz `context_thresholds_pct` cair no default; `autocompact_buffer_tokens` negativo é aceito; a regra de rearme não cobre menor threshold < 25 nem queda em dois passos (96 → 55 → 30); o teste de settings malformado só quebra o último arquivo lido; no fallback jq, `jq.exe` nativo no Git Bash emite CRLF e um buffer não inteiro quebra a aritmética.
 - A folga de 33K é a mesma para modelos 200K (gatilho 167K) sem confirmação de que eles compactam aí; a barra pode passar de 100% nesses modelos.
 
 ---
-Last updated: 2026-12-31T14:38:04Z
+Last updated: 2026-12-31T14:52:49Z
 Generated by Claude Code Token Monitor (manual)

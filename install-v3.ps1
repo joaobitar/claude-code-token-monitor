@@ -320,7 +320,7 @@ function Resolve-CompactTrigger([string]$ModelId, [long]$ModelWindow, [long]$Buf
 # context_window_size is the correct field name (not budget_tokens).
 # The denominator is the auto-compact trigger, not context_window_size: 100% means
 # "compaction runs now". We take the Max of our own count and Claude Code's
-# (current_usage, or used_percentage rescaled to the trigger) to never underestimate.
+# (current_usage, else used_percentage) to never underestimate.
 $budgetTokens = if ($null -ne $json.context_window.context_window_size) { [long]$json.context_window.context_window_size } else { 0 }
 $tokInput     = if ($null -ne $json.context_window.total_input_tokens)  { [long]$json.context_window.total_input_tokens }  else { 0 }
 $tokOutput    = if ($null -ne $json.context_window.total_output_tokens) { [long]$json.context_window.total_output_tokens } else { 0 }
@@ -332,9 +332,14 @@ $triggerTokens = Resolve-CompactTrigger $modelId $budgetTokens $cfg.autocompact_
 $apiPct  = if ($null -ne $json.context_window.used_percentage) { [int]$json.context_window.used_percentage } else { 0 }
 $calcPct = 0
 if ($triggerTokens -gt 0) {
+    # Without current_usage, used_percentage stays as the payload gives it: it is relative to
+    # the auto-compact window since Claude Code 2.1.336 and to the full window before, so
+    # rescaling would be wrong on one of them. Unscaled it is a safe floor on both.
     $cu = $json.context_window.current_usage
-    $apiTokens = if ($null -ne $cu) { [long]$cu.input_tokens + [long]$cu.cache_creation_input_tokens + [long]$cu.cache_read_input_tokens } else { $apiPct * $budgetTokens / 100.0 }
-    $apiPct  = [int][math]::Ceiling($apiTokens  * 100.0 / $triggerTokens)
+    if ($null -ne $cu) {
+        $apiTokens = [long]$cu.input_tokens + [long]$cu.cache_creation_input_tokens + [long]$cu.cache_read_input_tokens
+        $apiPct    = [int][math]::Ceiling($apiTokens * 100.0 / $triggerTokens)
+    }
     $calcPct = [int][math]::Ceiling($tokensUsed * 100.0 / $triggerTokens)
 }
 $pct = [Math]::Max($calcPct, $apiPct)
@@ -379,11 +384,13 @@ if (Test-Path $saveDoneFile) {
 
 $stateFile = Join-Path $claudeDir "threshold-state.json"
 # firedPct = highest context threshold already fired in this cycle (0 = none)
-$state = @{ firedPct = 0; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
+$sessionId = if ($json.session_id) { [string]$json.session_id } else { "" }
+$state = @{ firedPct = 0; lastPct = 0; sessionId = ""; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
 if (Test-Path $stateFile) {
     try {
         $s = Get-Content $stateFile -Raw | ConvertFrom-Json
         if ($null -ne $s.firedPct)       { $state.firedPct       = [int]$s.firedPct }
+        if ($null -ne $s.sessionId)      { $state.sessionId      = [string]$s.sessionId }
         if ($null -ne $s.lastPct)        { $state.lastPct        = [int]$s.lastPct }
         if ($null -ne $s.t5h)            { $state.t5h            = [bool]$s.t5h }
         if ($null -ne $s.last5hResetsAt) { $state.last5hResetsAt = [long]$s.last5hResetsAt }
@@ -395,8 +402,10 @@ if (Test-Path $stateFile) {
 $thresholds   = $cfg.context_thresholds_pct
 $minThreshold = $thresholds[0]
 $isNewSession = ($state.lastPct -gt 20) -and ($pct -lt 5)
-# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
-$isCompacted  = ($state.lastPct -ge $minThreshold) -and ($pct -lt ($minThreshold - 20))
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle.
+# Same session only: this file is per project, and a second session sitting at a low pct
+# is not a compaction of this one - without the check the two re-fire each other forever.
+$isCompacted  = ($sessionId -eq $state.sessionId) -and ($state.lastPct -ge $minThreshold) -and ($pct -lt ($minThreshold - 20))
 if ($isNewSession -or $isCompacted) { $state.firedPct = 0 }
 
 # Fire the highest newly-crossed threshold only: a jump across several boundaries
@@ -408,6 +417,7 @@ if ($crossed -and $crossed -gt $state.firedPct) {
     $trigger = "threshold_${crossed}pct_used"
 }
 $state.lastPct = $pct
+$state.sessionId = $sessionId
 
 # -- 5h rate-limit threshold (default 96%, configurable via rate_limit_5h_threshold_pct) --
 # A new 5h window is detected by resets_at changing; that's what re-arms t5h,

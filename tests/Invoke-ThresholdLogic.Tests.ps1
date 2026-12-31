@@ -59,6 +59,7 @@ BeforeAll {
             [int]$Pct                = 0,
             [long]$BudgetTokens      = 200000,
             [object]$Thresholds      = $null,
+            [string]$SessionId       = "",
             [switch]$KeepState
         )
 
@@ -79,7 +80,7 @@ BeforeAll {
         # Build a payload that produces the desired pct
         # pct = ceil(tokensUsed / budget * 100)  =>  tokensUsed = ceil(pct * budget / 100)
         $tokensNeeded = [long][math]::Ceiling($Pct * $BudgetTokens / 100.0)
-        $payload = New-TestPayload -BudgetTokens $BudgetTokens -InputTokens $tokensNeeded
+        $payload = New-TestPayload -BudgetTokens $BudgetTokens -InputTokens $tokensNeeded -SessionId $SessionId
 
         $json = $payload | ConvertTo-Json -Depth 5
 
@@ -275,5 +276,26 @@ Describe "Threshold logic - re-arm after compaction" {
         Invoke-MonitorWithState -InitialState @{ firedPct = 95; lastPct = 96 } -Pct 30 | Out-Null
         (Invoke-MonitorWithState -KeepState -Pct 72).firedPct | Should -Be 70
         $Script:PendingMarker | Should -Exist
+    }
+}
+
+Describe "Threshold logic - two sessions sharing one project" {
+    # threshold-state.json is per project. Another session sitting at a low pct is not
+    # a compaction of this one, and must not re-arm what this one already fired.
+
+    BeforeEach { Reset-ThresholdFixture }
+
+    It "another session's low pct does not re-arm, so alternating sessions do not re-fire" {
+        (Invoke-MonitorWithState -SessionId 'session-a' -Pct 86).firedPct | Should -Be 85
+        Remove-Item $Script:PendingMarker -Force
+
+        (Invoke-MonitorWithState -KeepState -SessionId 'session-b' -Pct 10).firedPct | Should -Be 85
+        (Invoke-MonitorWithState -KeepState -SessionId 'session-a' -Pct 86).firedPct | Should -Be 85
+        $Script:PendingMarker | Should -Not -Exist
+    }
+
+    It "the same session dropping after a compaction still re-arms" {
+        Invoke-MonitorWithState -SessionId 'session-a' -Pct 96 | Out-Null
+        (Invoke-MonitorWithState -KeepState -SessionId 'session-a' -Pct 30).firedPct | Should -Be 0
     }
 }

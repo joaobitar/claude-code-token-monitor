@@ -10,7 +10,7 @@ Sistema de monitoramento de tokens para Claude Code CLI. Instala hooks que:
 5. Ao cruzar um limite configurável (default 96%) do rate limit de 5h, salvam `CONTEXT.md` e forçam Claude a avisar o usuário e perguntar sobre agendar reinício automático (Stop hook)
 6. Ao cruzar um limite configurável (default 96%) do rate limit semanal, salvam `CONTEXT.md` e forçam Claude a avisar o usuário com a data/hora em que a janela renova (Stop hook, sem pergunta de reinício)
 
-**Versão atual**: 3.8 — a barra e os thresholds de contexto passam a ser medidos contra o **gatilho de compactação automática** do Claude Code (janela de autocompact resolvida a cada refresh a partir de env var e settings, menos `autocompact_buffer_tokens`), não contra `context_window_size`; os thresholds viram configuráveis (`context_thresholds_pct`, 1 a 3 valores, default `[70, 85, 95]`); o estado `t70`/`t85`/`t95` vira um inteiro `firedPct`; e os thresholds rearmam depois de uma compactação. Suíte foi de 131 para 179 testes.
+**Versão atual**: 3.8 — a barra e os thresholds de contexto passam a ser medidos contra o **gatilho de compactação automática** do Claude Code (janela de autocompact resolvida a cada refresh a partir de env var e settings, menos `autocompact_buffer_tokens`), não contra `context_window_size`; os thresholds viram configuráveis (`context_thresholds_pct`, 1 a 3 valores, default `[70, 85, 95]`); o estado `t70`/`t85`/`t95` vira um inteiro `firedPct`; e os thresholds rearmam depois de uma compactação. Suíte foi de 131 para 181 testes.
 
 **Versão anterior**: 3.7 — alerta de rate limit **semanal** espelhando o de 5h (`save_on_weekly_threshold`, `rate_limit_weekly_threshold_pct`, marcador `pending-weekly-alert.json`, estado `tWeek`/`lastWeekResetsAt`); nova chave `save_on_context_threshold` que desliga o save de 70/85/95% sem mexer no display; e **modo monitor-only** no instalador (pergunta `Install the CONTEXT.md hooks? [Y/n]`, ou `-NoHooks` / `--no-hooks`), que instala só a barra de status e grava os três `save_on_*` como `false`. Suíte foi de 89 para 131 testes, incluindo um que compara os hooks gerados pelo instalador com os do repo.
 
@@ -97,6 +97,7 @@ Claude Code (/save-context)
 - Estado persistido em `.claude/threshold-state.json` como **um inteiro**, `firedPct` = maior threshold já disparado no ciclo (`0` = nenhum). Não existem mais `t70`/`t85`/`t95`; um state file antigo é lido como `firedPct = 0` (no máximo um save repetido após o upgrade)
 - Dispara quando o maior threshold `≤ pct` é maior que `firedPct`. Isso é a regra antiga ("dispara o mais alto cruzado, marca os menores como feitos") com um número só: 60% → 87% dispara apenas o 85
 - `firedPct` volta a `0` em dois casos: **nova sessão** (`lastPct > 20` e `pct < 5`) e **compactação** (`lastPct ≥ min` e `pct < min − 20`, `min` = menor threshold; no default, de ≥ 70% para < 50%). O segundo existe porque uma sessão longa compacta mais de uma vez e cada ciclo precisa do seu save; subir `/autocompact` no meio da sessão cai na mesma regra, corretamente
+- A regra de compactação só vale quando o `session_id` do payload é o mesmo gravado no state (`sessionId`). O state file é por projeto: sem isso, duas sessões abertas no mesmo projeto (uma em 86%, outra em 10%) rearmavam uma à outra e o save disparava a cada alternância
 - O trigger é `threshold_<N>pct_used` e o marcador leva `threshold = N`. `stop-hook.ps1` e `save-context.ps1` tratam os dois como texto livre — não criem lista fixa de nomes
 - Os rótulos `ATN`/`WARN`/`CRIT` e o gradiente da barra continuam em 70/85/95 **fixos de propósito**: são display, não gatilho de save
 - Em reinstall, o state file é deletado → todos os thresholds disparam do zero
@@ -152,8 +153,8 @@ W       = janela de autocompact (resolvida abaixo), limitada a context_window_si
 gatilho = W − autocompact_buffer_tokens          (default 33000)
 calcPct = ceil((total_input_tokens + total_output_tokens) / gatilho × 100)
 apiPct  = ceil(tokens do Claude Code / gatilho × 100)
-          tokens do Claude Code = current_usage.input_tokens + cache_creation_input_tokens + cache_read_input_tokens,
-          ou, sem current_usage, used_percentage × context_window_size / 100
+          tokens do Claude Code = current_usage.input_tokens + cache_creation_input_tokens + cache_read_input_tokens
+          sem current_usage: apiPct = used_percentage, cru
 pct     = Max(calcPct, apiPct)
 ```
 
@@ -167,6 +168,8 @@ Resolução de `W` (`Resolve-CompactTrigger`, a cada invocação — é o que fa
 Valores aceitos (`ConvertTo-WindowTokens`): número, `500k`/`1M`, `100`–`1000` = milhares, `auto`. Abaixo de 100000 ou não numérico conta como não definido. Arquivo de settings malformado é pulado — a barra nunca quebra por isso.
 
 `total_input_tokens` já inclui os tokens de cache (verificado por dump) — não some os campos `cache_*` por cima.
+
+**`used_percentage` nunca é reescalado.** Desde o Claude Code 2.1.336 ele é `total_input_tokens` sobre a janela de autocompact (antes era sobre `context_window_size`). Multiplicar por `context_window_size` mostrava 137% para um uso real de ~55% em modelo 1M. Usado cru ele é um piso seguro nas duas versões — e, na nova, um cross-check: se o Claude Code estiver usando uma janela menor que a que o hook resolveu (ex: `--autocompact`), o `Max` puxa a barra para o valor dele.
 
 **Limitações conhecidas**:
 - A folga de 33K é observada (400K → ~367K, 1M → ~967K), não documentada. Por isso é config (`autocompact_buffer_tokens`), e vale para todo modelo: errar para baixo dispara o save mais cedo, nunca tarde. A barra pode passar de 100%; isso não é bug
@@ -261,7 +264,7 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 ```
 
-179 testes em 6 arquivos. Regras dos testes:
+181 testes em 6 arquivos. Regras dos testes:
 - `Invoke-Installer.Tests.ps1` compara os hooks gerados pelo instalador com os de `.claude/hooks/` (`statusline-monitor.ps1` e `stop-hook.ps1`). Se você editar um hook e esquecer o instalador (ou vice-versa), esse teste falha — é a rede de segurança da regra "edite os dois".
 - `tests/helpers/New-TestPayload.ps1` monta o payload — mantenha os nomes de campo iguais aos do payload real (`context_window_size`, não `budget_tokens`). Divergência aqui faz todo teste de porcentagem passar a ver budget 0 e falhar em bloco.
 - Os testes que executam `statusline-monitor.ps1` ou `stop-hook.ps1` copiam o script para um `.claude/hooks/` temporário com `monitor-config.json` próprio. Nunca rode o script do repo real numa asserção: `$PSScriptRoot` faria ele ler a config da máquina do dev (ex: `show_cost: false`), escrever `threshold-state.json` no projeto e consumir marcadores de verdade.

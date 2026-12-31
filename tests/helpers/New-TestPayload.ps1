@@ -13,6 +13,7 @@ function New-TestPayload {
         [double]$TotalCostUsd   = 0,
         [string]$ModelName      = "Claude Sonnet 4.6",
         [string]$ModelId        = "",
+        [string]$SessionId      = "",
         [hashtable]$CurrentUsage = $null,
         [string]$ProjectDir     = ""
     )
@@ -35,7 +36,7 @@ function New-TestPayload {
     $modelObj = @{ display_name = $ModelName }
     if ($ModelId) { $modelObj.id = $ModelId }
 
-    return @{
+    $payload = @{
         context_window = $cw
         cost = @{
             total_cost_usd = $TotalCostUsd
@@ -55,4 +56,7 @@ function New-TestPayload {
             project_dir = $ProjectDir
         }
     }
+    # Two Claude Code sessions in one project share threshold-state.json; this tells them apart
+    if ($SessionId) { $payload.session_id = $SessionId }
+    return $payload
 }

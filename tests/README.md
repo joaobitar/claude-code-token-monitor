@@ -1,6 +1,6 @@
 # Token Monitor Tests
 
-Automated tests for Claude Code Token Monitor v3.8 using **Pester v5**. 179 tests.
+Automated tests for Claude Code Token Monitor v3.8 using **Pester v5**. 181 tests.
 
 ## Quick start
 

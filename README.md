@@ -36,7 +36,7 @@ Sistema de monitoramento de tokens para Claude Code CLI com save-context automá
 - Um `/autocompact` no meio da sessão aparece na barra no refresh seguinte
 - Usa `Max(calcPct, apiPct)`, os dois sobre o gatilho:
   - `calcPct = ceil((total_input_tokens + total_output_tokens) / gatilho × 100)`
-  - `apiPct` = contagem do próprio Claude Code (`current_usage`, ou `used_percentage` reescalado da janela máxima para o gatilho)
+  - `apiPct` = contagem do próprio Claude Code: `current_usage` sobre o gatilho; sem `current_usage`, o `used_percentage` do payload como veio (desde o Claude Code 2.1.336 ele já é relativo à janela de autocompact)
 - Limitação: a flag `--autocompact` da linha de comando não é visível para o status line. Use `/autocompact`, settings ou a variável de ambiente
 
 **Sem dependências extras**
@@ -214,7 +214,7 @@ O estado dos thresholds é persistido em `.claude/threshold-state.json`. A cada 
 1. Calcula `pct = Max(calcPct, apiPct)` contra o gatilho de compactação
 2. Lê os thresholds de `context_thresholds_pct` (default `70, 85, 95`)
 3. Pega o threshold mais alto que `pct` já alcançou (≥). Se ele for maior que `firedPct` — o maior threshold já disparado neste ciclo — dispara e grava `firedPct`
-4. Zera `firedPct` (rearma tudo) em dois casos: nova sessão (`pct` abaixo de 5% após ter sido > 20%) ou compactação (`pct` cai para mais de 20 pontos abaixo do menor threshold, vindo de cima dele — com o default, de ≥ 70% para < 50%)
+4. Zera `firedPct` (rearma tudo) em dois casos: nova sessão (`pct` abaixo de 5% após ter sido > 20%) ou compactação (`pct` cai para mais de 20 pontos abaixo do menor threshold, vindo de cima dele — com o default, de ≥ 70% para < 50%). A regra de compactação só vale dentro da mesma sessão (`session_id`): duas sessões abertas no mesmo projeto dividem o `threshold-state.json`, e a porcentagem baixa de uma não rearma a outra
 
 **Exemplo de pulo de boundary:**
 ```

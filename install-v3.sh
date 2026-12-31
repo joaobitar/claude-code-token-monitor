@@ -333,7 +333,7 @@ def resolve_trigger(model_id, model_window, buffer, files):
 # total_input_tokens already includes cache tokens - do not add cache fields again.
 # The denominator is the auto-compact trigger, not context_window_size: 100% means
 # "compaction runs now". We take the max of our own count and Claude Code's
-# (current_usage, or used_percentage rescaled to the trigger) to never underestimate.
+# (current_usage, else used_percentage) to never underestimate.
 budget      = int(cw.get("context_window_size") or 0)
 tok_in      = int(cw.get("total_input_tokens") or 0)
 tok_out     = int(cw.get("total_output_tokens") or 0)
@@ -344,12 +344,13 @@ trigger_tokens = resolve_trigger(str(model_d.get("id") or ""), budget, buffer_to
 api_pct  = int(cw.get("used_percentage") or 0)
 calc_pct = 0
 if trigger_tokens > 0:
+    # Without current_usage, used_percentage stays as the payload gives it: it is relative to
+    # the auto-compact window since Claude Code 2.1.336 and to the full window before, so
+    # rescaling would be wrong on one of them. Unscaled it is a safe floor on both.
     cu = cw.get("current_usage")
     if isinstance(cu, dict):
         api_tokens = sum(int(cu.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    else:
-        api_tokens = api_pct * budget / 100.0
-    api_pct  = math.ceil(api_tokens  * 100.0 / trigger_tokens)
+        api_pct = math.ceil(api_tokens * 100.0 / trigger_tokens)
     calc_pct = math.ceil(tokens_used * 100.0 / trigger_tokens)
 pct = max(calc_pct, api_pct)
 
@@ -405,6 +406,7 @@ print(f"RESETS_AT_WK={resets_at_wk}")
 print(f"RESET_STR_WK={shlex.quote(reset_str_wk)}")
 print(f"TOK_STR={shlex.quote(tok_str)}")
 print(f"THRESHOLDS={shlex.quote(' '.join(str(t) for t in thresholds))}")
+print(f"SESSION_ID={shlex.quote(str(d.get('session_id') or ''))}")
 PY
     )"
 elif command -v jq &>/dev/null; then
@@ -412,6 +414,7 @@ elif command -v jq &>/dev/null; then
     TOKENS_USED=$(echo "$raw" | jq -r '(.context_window.total_input_tokens // 0) + (.context_window.total_output_tokens // 0)')
     API_PCT=$(echo "$raw" | jq -r '.context_window.used_percentage // 0')
     MODEL_ID=$(echo "$raw" | jq -r '.model.id // ""')
+    SESSION_ID=$(echo "$raw" | jq -r '.session_id // ""')
     PROJECT_DIR=$(echo "$raw" | jq -r '.workspace.project_dir // .workspace.current_dir // .cwd // ""')
 
     # Same rules as the python path above, in jq + awk.
@@ -475,11 +478,13 @@ elif command -v jq &>/dev/null; then
     TRIGGER_TOKENS=$(resolve_trigger_jq "$MODEL_ID" "${BUDGET:-0}" "${BUFFER:-33000}")
     CALC_PCT=0
     if [ "${TRIGGER_TOKENS:-0}" -gt 0 ] 2>/dev/null; then
-        # Claude Code's own count: current_usage when present, else used_percentage of the full window
-        API_TOKENS=$(echo "$raw" | jq -r --argjson p "${API_PCT:-0}" --argjson b "$BUDGET" 'if (.context_window.current_usage | type) == "object" then (.context_window.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) else ($p * $b / 100) end')
+        # Claude Code's own count: current_usage when present. Otherwise used_percentage is kept
+        # as given - what it is a percentage of changed in Claude Code 2.1.336, so no rescaling.
+        API_TOKENS=$(echo "$raw" | jq -r 'if (.context_window.current_usage | type) == "object" then (.context_window.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) else empty end')
         CALC_PCT=$(awk "BEGIN { x=$TOKENS_USED*100.0/$TRIGGER_TOKENS; i=int(x); printf \"%d\", (x>i)?i+1:i }")
-        API_PCT=$(awk "BEGIN { x=$API_TOKENS*100.0/$TRIGGER_TOKENS; i=int(x); printf \"%d\", (x>i)?i+1:i }")
+        [ -n "$API_TOKENS" ] && API_PCT=$(awk "BEGIN { x=$API_TOKENS*100.0/$TRIGGER_TOKENS; i=int(x); printf \"%d\", (x>i)?i+1:i }")
     fi
+    API_PCT=${API_PCT%.*}
     PCT=$(( CALC_PCT > API_PCT ? CALC_PCT : API_PCT ))
     COST=$(echo "$raw"  | jq -r '.cost.total_cost_usd // 0')
     MODEL=$(echo "$raw" | jq -r '.model.display_name // "Claude"')
@@ -507,15 +512,16 @@ STATE_FILE="$CLAUDE_DIR/threshold-state.json"
 CFG_FILE="$CLAUDE_DIR/monitor-config.json"
 HOOKS_DIR_LOCAL="$CLAUDE_DIR/hooks"
 # fired_pct = highest context threshold already fired in this cycle (0 = none)
-fired_pct=0; last_pct=0; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
+fired_pct=0; last_pct=0; last_session=""; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
 if [ -f "$STATE_FILE" ] && command -v python3 &>/dev/null; then
-    read -r fired_pct last_pct t5h last_5h_resets_at tweek last_week_resets_at <<< "$(python3 - "$STATE_FILE" <<'PY'
+    read -r fired_pct last_pct t5h last_5h_resets_at tweek last_week_resets_at last_session <<< "$(python3 - "$STATE_FILE" <<'PY'
 import sys, json
 try:
     with open(sys.argv[1]) as f: s = json.load(f)
     print(int(s.get("firedPct",0)), int(s.get("lastPct",0)),
           str(s.get("t5h","false")).lower(), int(s.get("last5hResetsAt",0)),
-          str(s.get("tWeek","false")).lower(), int(s.get("lastWeekResetsAt",0)))
+          str(s.get("tWeek","false")).lower(), int(s.get("lastWeekResetsAt",0)),
+          str(s.get("sessionId","")))
 except Exception:
     print("0 0 false 0 false 0")
 PY
@@ -547,8 +553,11 @@ THRESHOLDS=${THRESHOLDS:-70 85 95}
 min_threshold=${THRESHOLDS%% *}
 is_reset=false
 [ "$last_pct" -gt 20 ] && [ "$PCT" -lt 5 ] && is_reset=true
-# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
-[ "$last_pct" -ge "$min_threshold" ] && [ "$PCT" -lt $(( min_threshold - 20 )) ] && is_reset=true
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle.
+# Same session only: this file is per project, and a second session sitting at a low pct
+# is not a compaction of this one - without the check the two re-fire each other forever.
+SESSION_ID=${SESSION_ID//[^A-Za-z0-9_-]/}
+[ "$SESSION_ID" = "$last_session" ] && [ "$last_pct" -ge "$min_threshold" ] && [ "$PCT" -lt $(( min_threshold - 20 )) ] && is_reset=true
 [ "$is_reset" = "true" ] && fired_pct=0
 
 # Fire the highest newly-crossed threshold only: a jump across several boundaries
@@ -598,6 +607,7 @@ if command -v python3 &>/dev/null; then
 import json, os
 s = {
     'firedPct': $fired_pct,
+    'sessionId': '$SESSION_ID',
     'lastPct': $PCT,
     't5h': $( [ "$t5h" = "true" ] && echo 'True' || echo 'False' ),
     'last5hResetsAt': $last_5h_resets_at,

@@ -143,10 +143,11 @@ Describe "statusline-monitor.ps1 - percentage against the trigger" {
         $out | Should -Match '\(10k/400k\)'
     }
 
-    It "rescales used_percentage from the model window to the trigger" {
-        # 37% of 1M = 370000 tokens; 370000 / 367000 -> ceil = 101
-        $out = Invoke-Monitor -Payload (New-TestPayload -BudgetTokens 1000000 -ModelId 'claude-opus-5-5' -InputTokens 0 -UsedPercentage 37)
-        $out | Should -Match ' 101% '
+    It "takes used_percentage as given, never rescaled" {
+        # Since Claude Code 2.1.336 used_percentage is already relative to the auto-compact
+        # window; multiplying it by context_window_size would show 137% here.
+        $out = Invoke-Monitor -Payload (New-TestPayload -BudgetTokens 1000000 -ModelId 'claude-opus-5-5' -InputTokens 0 -UsedPercentage 50)
+        $out | Should -Match ' 50% '
     }
 
     It "prefers current_usage over used_percentage" {
