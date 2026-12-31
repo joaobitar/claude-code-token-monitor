@@ -106,6 +106,13 @@ Aprovado pelo usuário em 2026-12-31, junto com a retomada da v3.8.
 
 **Escopo extra**: mesma lógica no `statusline-monitor.sh` do `install-v3.sh`; `tests/Invoke-ThresholdLogic.Tests.ps1` migra de `t70/t85/t95` para `firedPct`; README e CLAUDE.md documentam a chave.
 
+## Correções pós-revisão (2026-12-31)
+
+Duas regras acima mudaram na revisão final da branch; o código e o CLAUDE.md seguem estas:
+
+- **`used_percentage` não é reescalado.** A seção "Porcentagem" mandava reescalar `used_percentage × context_window_size / T`. A premissa ("`used_percentage` é sobre a janela cheia") deixou de valer no Claude Code 2.1.336: ele passou a ser `total_input_tokens` sobre a janela de autocompact. Sem `current_usage`, o hook usa `used_percentage` cru como piso do `Max`.
+- **Rearme pós-compactação só dentro da mesma sessão.** `threshold-state.json` é por projeto; o state ganhou `sessionId` (do `session_id` do payload) e a regra `lastPct ≥ min` e `pct < min − 20` só se aplica quando ele bate. Sem isso, duas sessões no mesmo projeto rearmavam uma à outra.
+
 ## Para o implementador decidir
 
 - Estrutura interna das funções de parse (`k`/`M`, bare 100–1000).
