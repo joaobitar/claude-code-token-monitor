@@ -345,6 +345,55 @@ function Format-Budget($t) {
     return "$t"
 }
 
+# "claude-haiku-5-5" -> "Haiku 5.5", "haiku" -> "Haiku", "claude-opus-4-6[1m]" -> "Opus 4.6"
+function Format-ModelName([string]$Model) {
+    $words = @(); $nums = @()
+    foreach ($p in (($Model -replace '^claude-', '' -replace '\[.*\]$', '') -split '-')) {
+        if (-not $p -or $p -match '^\d{8}$') { continue }   # 8 digits = release date
+        if ($p -match '^\d+$') { $nums += $p } else { $words += $p }
+    }
+    $name = $words -join ' '
+    if ($name) { $name = $name.Substring(0, 1).ToUpper() + $name.Substring(1) }
+    return (@($name, ($nums -join '.')) | Where-Object { $_ }) -join ' '
+}
+
+# Models of the subagents still running in this session, as " + Haiku 5.5 + 2x Opus 5.6".
+# The payload only describes the main session. Each subagent writes
+# <transcript minus .jsonl>\subagents\agent-<id>.meta.json with its model, and gets
+# finished=true there when it ends. That layout is Claude Code internals, not a
+# documented contract - so any surprise here means "no suffix", never a broken bar.
+function Get-SubagentModelSuffix([string]$TranscriptPath) {
+    try {
+        if (-not $TranscriptPath) { return "" }
+        $dir = Join-Path ($TranscriptPath -replace '\.jsonl$', '') "subagents"
+        if (-not (Test-Path -LiteralPath $dir)) { return "" }
+
+        $files = @(Get-ChildItem -LiteralPath $dir -Filter "agent-*" -File)
+        $times = @{}
+        foreach ($f in $files) { $times[$f.Name] = $f.LastWriteTime }
+
+        # An interrupted subagent never gets finished=true, so one that has not written
+        # for 15 minutes counts as gone. Timestamps first: old metas are never parsed,
+        # which keeps a session with hundreds of finished subagents cheap.
+        $cutoff = (Get-Date).AddMinutes(-15)
+        $counts = @{}
+        foreach ($f in $files) {
+            if ($f.Name -notlike "*.meta.json") { continue }
+            $jsonl = ($f.Name -replace '\.meta\.json$', '') + ".jsonl"
+            $stamp = if ($times.ContainsKey($jsonl)) { $times[$jsonl] } else { $f.LastWriteTime }
+            if ($stamp -lt $cutoff) { continue }
+            $m = $null
+            try { $m = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+            if ($null -eq $m -or $m.finished -eq $true -or $m.model -isnot [string]) { continue }
+            $name = Format-ModelName $m.model
+            if ($name) { $counts[$name] = 1 + [int]$counts[$name] }
+        }
+        if ($counts.Count -eq 0) { return "" }
+        $labels = foreach ($n in ($counts.Keys | Sort-Object)) { if ($counts[$n] -gt 1) { "$($counts[$n])x $n" } else { $n } }
+        return " + " + (@($labels) -join " + ")
+    } catch { return "" }
+}
+
 # ── Progress bar ───────────────────────────────────────────────────────────
 $barWidth = 20
 $filled   = [math]::Round($pct * $barWidth / 100)
@@ -383,7 +432,7 @@ if ($cfg.show_reset) { $rateStr += "reset ${resetStr}" }
 if ($rateStr.Count -gt 0) { $parts += ($rateStr -join "  ") }
 if ($cfg.show_week)  { $parts += "$e[34mWeek: ${pctWeek}%$reset" }
 if ($cfg.show_cost)  { $parts += "$e[33m${costStr}$reset" }
-if ($cfg.show_model) { $parts += "$e[36m${model}$reset" }
+if ($cfg.show_model) { $parts += "$e[36m${model}$(Get-SubagentModelSuffix ([string]$json.transcript_path))$reset" }
 
 foreach ($line in $saveNotify) { Write-Host $line }
 Write-Host ($parts -join " ${dim}|$reset ")

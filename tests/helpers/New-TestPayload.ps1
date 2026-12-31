@@ -14,6 +14,7 @@ function New-TestPayload {
         [string]$ModelName      = "Claude Sonnet 4.6",
         [string]$ModelId        = "",
         [string]$SessionId      = "",
+        [string]$TranscriptPath = "",
         [hashtable]$CurrentUsage = $null,
         [string]$ProjectDir     = ""
     )
@@ -58,5 +59,7 @@ function New-TestPayload {
     }
     # Two Claude Code sessions in one project share threshold-state.json; this tells them apart
     if ($SessionId) { $payload.session_id = $SessionId }
+    # Subagent metadata lives next to the session transcript: <transcript minus .jsonl>\subagents\
+    if ($TranscriptPath) { $payload.transcript_path = $TranscriptPath }
     return $payload
 }
