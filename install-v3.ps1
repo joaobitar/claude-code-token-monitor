@@ -1,6 +1,6 @@
 ﻿# Claude Code Token Monitor - Install v3
 # - Budget: 200k tokens
-# - Thresholds: 70%, 85%, 95% used (saves CONTEXT.md at each)
+# - Thresholds: 70%, 85%, 95% of the auto-compact trigger by default, configurable (saves CONTEXT.md at each)
 # - Status line: tokens used, 5h window stats, weekly stats
 # - Installs /save-context slash command locally
 # - Pre-compact hook saves before compaction
@@ -39,7 +39,7 @@ $nonInteractive = @([Environment]::GetCommandLineArgs() | Where-Object { $_ -mat
 if (-not $NoHooks -and -not $nonInteractive -and -not $NoClaudeMdPrompt) {
     try {
         Write-Host "The monitor can run as a status bar only, or also install the CONTEXT.md hooks" -ForegroundColor Gray
-        Write-Host "(auto-save at 70/85/95% context, PreCompact, Stop, /save-context, rate-limit alerts)." -ForegroundColor Gray
+        Write-Host "(auto-save at the context thresholds, PreCompact, Stop, /save-context, rate-limit alerts)." -ForegroundColor Gray
         $answer = Read-Host "Install the CONTEXT.md hooks? [Y/n]"
         if ($answer -match '^(n|no|nao)$') { $InstallHooks = $false }
         Write-Host ""
@@ -147,6 +147,8 @@ $defaultCfg = [ordered]@{
     rate_limit_5h_threshold_pct     = 96
     save_on_weekly_threshold        = $InstallHooks
     rate_limit_weekly_threshold_pct = 96
+    autocompact_buffer_tokens       = 33000
+    context_thresholds_pct          = @(70, 85, 95)
 }
 # The install mode owns these three: they are rewritten on every install so a
 # monitor-only project never spawns hooks it does not have, and a later full
@@ -207,18 +209,140 @@ $reset = "$e[0m"
 $bold  = "$e[1m"
 $dim   = "$e[2m"
 
+# -- Paths --
+# Use $PSScriptRoot (absolute) so paths are reliable regardless of cwd or payload content
+$hooksDir    = $PSScriptRoot                     # .claude/hooks/
+$claudeDir   = Split-Path $PSScriptRoot -Parent  # .claude/
+$projectRoot = Split-Path $claudeDir -Parent     # project root
+
+# -- Display config (also holds the save_on_* feature flags) --
+$cfgFile = Join-Path $claudeDir "monitor-config.json"
+$cfg = @{
+    show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true
+    save_on_context_threshold=$true
+    save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
+    save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
+    autocompact_buffer_tokens=33000
+    context_thresholds_pct=@(70, 85, 95)
+}
+
+# 1 to 3 whole percentages (1-100), ascending; of more than 3 the highest win.
+# Anything unusable falls back to 70/85/95.
+function ConvertTo-ThresholdList($Value) {
+    $list = @()
+    foreach ($v in @($Value)) {
+        if ($null -eq $v -or $v -is [bool]) { continue }
+        $n = 0
+        if ([int]::TryParse([string]$v, [ref]$n) -and $n -ge 1 -and $n -le 100) { $list += $n }
+    }
+    $list = @($list | Sort-Object -Unique | Select-Object -Last 3)
+    if ($list.Count -eq 0) { return @(70, 85, 95) }
+    return $list
+}
+if (Test-Path $cfgFile) {
+    try {
+        $c = Get-Content $cfgFile -Raw | ConvertFrom-Json
+        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_context_threshold','save_on_5h_threshold','save_on_weekly_threshold')) {
+            if ($null -ne $c.$k) { $cfg[$k] = [bool]$c.$k }
+        }
+        if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
+        if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
+        if ($null -ne $c.autocompact_buffer_tokens)       { $cfg['autocompact_buffer_tokens']       = [int]$c.autocompact_buffer_tokens }
+        if ($null -ne $c.context_thresholds_pct)          { $cfg['context_thresholds_pct']          = @(ConvertTo-ThresholdList $c.context_thresholds_pct) }
+    } catch {}
+}
+
+# -- Auto-compact trigger --
+# The payload only carries the model's full window (context_window_size). Claude Code
+# compacts earlier, at its auto-compact window minus a margin, and does not expose
+# that window to the status line - so it is resolved here the way Claude Code does:
+# env var, then managed / project-local / project / user settings.
+
+# 'auto', a token count, or $null. Accepts 500000, "500k", "1M", and a bare 100-1000 (thousands).
+function ConvertTo-WindowTokens($Value) {
+    if ($null -eq $Value -or $Value -is [bool]) { return $null }
+    $s = ([string]$Value).Trim()
+    if ($s -ieq 'auto') { return 'auto' }
+    if ($s -notmatch '^(\d+(?:\.\d+)?)\s*([kKmM]?)$') { return $null }
+    $n = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
+    switch ($Matches[2].ToLower()) {
+        'k'     { $n *= 1000 }
+        'm'     { $n *= 1000000 }
+        default { if ($n -ge 100 -and $n -le 1000) { $n *= 1000 } }
+    }
+    if ($n -lt 100000) { return $null }
+    return [long]$n
+}
+
+# Strongest scope first
+function Get-ClaudeSettingsFiles([string]$ProjectRoot) {
+    $userDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".claude" }
+    # Windows resets ProgramFiles in every child process, so the managed path cannot be
+    # redirected through it; CLAUDE_MONITOR_MANAGED_SETTINGS lets the test suite do that.
+    $managed = if ($env:CLAUDE_MONITOR_MANAGED_SETTINGS) { $env:CLAUDE_MONITOR_MANAGED_SETTINGS } else { Join-Path $env:ProgramFiles "ClaudeCode\managed-settings.json" }
+    return @(
+        $managed,
+        (Join-Path $ProjectRoot ".claude\settings.local.json"),
+        (Join-Path $ProjectRoot ".claude\settings.json"),
+        (Join-Path $userDir "settings.json")
+    )
+}
+
+# Tokens at which auto-compaction runs; 0 when the model window is unknown.
+function Resolve-CompactTrigger([string]$ModelId, [long]$ModelWindow, [long]$BufferTokens, [string[]]$SettingsFiles) {
+    if ($ModelWindow -le 0) { return 0 }
+    $window  = ConvertTo-WindowTokens $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    $enabled = $null
+    # modelSettings is keyed by model id; a "[1m]" style suffix may or may not be part of the key
+    $ids = @($ModelId, ($ModelId -replace '\[.*\]$', '')) | Where-Object { $_ } | Select-Object -Unique
+    foreach ($f in $SettingsFiles) {
+        if ($null -ne $window -and $null -ne $enabled) { break }
+        $s = $null
+        try { if (Test-Path $f) { $s = Get-Content $f -Raw | ConvertFrom-Json } } catch {}
+        if ($null -eq $s) { continue }
+        if ($null -eq $enabled -and $s.autoCompactEnabled -is [bool]) { $enabled = $s.autoCompactEnabled }
+        # First file with a value wins, "auto" included; per-model beats top-level inside a file
+        foreach ($id in $ids) {
+            if ($null -eq $window -and $s.modelSettings) { $window = ConvertTo-WindowTokens $s.modelSettings.$id.autoCompactWindow }
+        }
+        if ($null -eq $window) { $window = ConvertTo-WindowTokens $s.autoCompactWindow }
+    }
+    # Auto-compaction off: the only limit left is the model window itself
+    if ($enabled -eq $false) { return $ModelWindow }
+    if ($null -eq $window -or $window -is [string]) { $window = if ($ModelWindow -ge 1000000) { 400000 } else { $ModelWindow } }
+    $trigger = [Math]::Min([long]$window, $ModelWindow) - $BufferTokens
+    if ($trigger -le 0) { return $ModelWindow }
+    return $trigger
+}
+
 # -- Context window (current session) --
 # total_input_tokens already includes cache tokens (verified via payload dump).
 # context_window_size is the correct field name (not budget_tokens).
-# We take Max(calcPct, used_percentage) to never underestimate vs Claude Code's own counter.
+# The denominator is the auto-compact trigger, not context_window_size: 100% means
+# "compaction runs now". We take the Max of our own count and Claude Code's
+# (current_usage, else used_percentage) to never underestimate.
 $budgetTokens = if ($null -ne $json.context_window.context_window_size) { [long]$json.context_window.context_window_size } else { 0 }
 $tokInput     = if ($null -ne $json.context_window.total_input_tokens)  { [long]$json.context_window.total_input_tokens }  else { 0 }
 $tokOutput    = if ($null -ne $json.context_window.total_output_tokens) { [long]$json.context_window.total_output_tokens } else { 0 }
 $tokensUsed   = $tokInput + $tokOutput
 
+$modelId       = if ($json.model.id) { [string]$json.model.id } else { "" }
+$triggerTokens = Resolve-CompactTrigger $modelId $budgetTokens $cfg.autocompact_buffer_tokens (Get-ClaudeSettingsFiles $projectRoot)
+
 $apiPct  = if ($null -ne $json.context_window.used_percentage) { [int]$json.context_window.used_percentage } else { 0 }
-$calcPct = if ($budgetTokens -gt 0) { [int][math]::Ceiling($tokensUsed * 100.0 / $budgetTokens) } else { 0 }
-$pct     = [Math]::Max($calcPct, $apiPct)
+$calcPct = 0
+if ($triggerTokens -gt 0) {
+    # Without current_usage, used_percentage stays as the payload gives it: it is relative to
+    # the auto-compact window since Claude Code 2.1.336 and to the full window before, so
+    # rescaling would be wrong on one of them. Unscaled it is a safe floor on both.
+    $cu = $json.context_window.current_usage
+    if ($null -ne $cu) {
+        $apiTokens = [long]$cu.input_tokens + [long]$cu.cache_creation_input_tokens + [long]$cu.cache_read_input_tokens
+        $apiPct    = [int][math]::Ceiling($apiTokens * 100.0 / $triggerTokens)
+    }
+    $calcPct = [int][math]::Ceiling($tokensUsed * 100.0 / $triggerTokens)
+}
+$pct = [Math]::Max($calcPct, $apiPct)
 
 $cost  = if ($null -ne $json.cost.total_cost_usd) { $json.cost.total_cost_usd } else { 0 }
 $model = if ($json.model.display_name) { $json.model.display_name } else { "Claude" }
@@ -249,12 +373,6 @@ if ($projectDir -and (Test-Path "$projectDir\.git")) {
     } catch {}
 }
 
-# -- Threshold check (save-context at 70/85/95%, plus the 5h rate-limit alert) --
-# Use $PSScriptRoot (absolute) so paths are reliable regardless of cwd or payload content
-$hooksDir    = $PSScriptRoot                     # .claude/hooks/
-$claudeDir   = Split-Path $PSScriptRoot -Parent  # .claude/
-$projectRoot = Split-Path $claudeDir -Parent     # project root
-
 $saveDoneFile = Join-Path $claudeDir "save-done.txt"
 $saveNotify = @()
 if (Test-Path $saveDoneFile) {
@@ -264,34 +382,31 @@ if (Test-Path $saveDoneFile) {
     } catch {}
 }
 
-# -- Display config (also holds the save_on_* feature flags) --
-$cfgFile = Join-Path $claudeDir "monitor-config.json"
-$cfg = @{
-    show_repo=$true; show_branch=$true; show_context=$true; show_5h=$true; show_reset=$true; show_week=$true; show_cost=$true; show_model=$true
-    save_on_context_threshold=$true
-    save_on_5h_threshold=$true;     rate_limit_5h_threshold_pct=96
-    save_on_weekly_threshold=$true; rate_limit_weekly_threshold_pct=96
-}
-if (Test-Path $cfgFile) {
-    try {
-        $c = Get-Content $cfgFile -Raw | ConvertFrom-Json
-        foreach ($k in @('show_repo','show_branch','show_context','show_5h','show_reset','show_week','show_cost','show_model','save_on_context_threshold','save_on_5h_threshold','save_on_weekly_threshold')) {
-            if ($null -ne $c.$k) { $cfg[$k] = [bool]$c.$k }
-        }
-        if ($null -ne $c.rate_limit_5h_threshold_pct)     { $cfg['rate_limit_5h_threshold_pct']     = [int]$c.rate_limit_5h_threshold_pct }
-        if ($null -ne $c.rate_limit_weekly_threshold_pct) { $cfg['rate_limit_weekly_threshold_pct'] = [int]$c.rate_limit_weekly_threshold_pct }
-    } catch {}
-}
-
 $stateFile = Join-Path $claudeDir "threshold-state.json"
-$state = @{ t70 = $false; t85 = $false; t95 = $false; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
+# firedPct = highest context threshold already fired in this cycle (0 = none).
+# firedPct/lastPct are kept per session_id under "sessions": the file is per project,
+# and two sessions open in the same project must not reset or re-fire each other -
+# with refreshInterval they would do it every few seconds. Rate limits are account-wide,
+# so their keys stay global.
+$sessionKey = if ($json.session_id) { [string]$json.session_id } else { "_" }
+$sessions   = @{}
+$state = @{ firedPct = 0; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
 if (Test-Path $stateFile) {
     try {
         $s = Get-Content $stateFile -Raw | ConvertFrom-Json
-        if ($null -ne $s.t70)            { $state.t70            = [bool]$s.t70 }
-        if ($null -ne $s.t85)            { $state.t85            = [bool]$s.t85 }
-        if ($null -ne $s.t95)            { $state.t95            = [bool]$s.t95 }
-        if ($null -ne $s.lastPct)        { $state.lastPct        = [int]$s.lastPct }
+        if ($null -ne $s.sessions) {
+            foreach ($p in $s.sessions.PSObject.Properties) {
+                $sessions[$p.Name] = @{ firedPct = [int]$p.Value.firedPct; lastPct = [int]$p.Value.lastPct; seenAt = [long]$p.Value.seenAt }
+            }
+            if ($sessions.ContainsKey($sessionKey)) {
+                $state.firedPct = $sessions[$sessionKey].firedPct
+                $state.lastPct  = $sessions[$sessionKey].lastPct
+            }
+        } else {
+            # File written before v3.9 (top-level firedPct/lastPct): it becomes this session's state
+            if ($null -ne $s.firedPct)   { $state.firedPct       = [int]$s.firedPct }
+            if ($null -ne $s.lastPct)    { $state.lastPct        = [int]$s.lastPct }
+        }
         if ($null -ne $s.t5h)            { $state.t5h            = [bool]$s.t5h }
         if ($null -ne $s.last5hResetsAt) { $state.last5hResetsAt = [long]$s.last5hResetsAt }
         if ($null -ne $s.tWeek)            { $state.tWeek            = [bool]$s.tWeek }
@@ -299,21 +414,20 @@ if (Test-Path $stateFile) {
     } catch {}
 }
 
+$thresholds   = $cfg.context_thresholds_pct
+$minThreshold = $thresholds[0]
 $isNewSession = ($state.lastPct -gt 20) -and ($pct -lt 5)
-if ($isNewSession) { $state.t70 = $false; $state.t85 = $false; $state.t95 = $false }
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
+$isCompacted  = ($state.lastPct -ge $minThreshold) -and ($pct -lt ($minThreshold - 20))
+if ($isNewSession -or $isCompacted) { $state.firedPct = 0 }
 
-# Fire highest newly-crossed threshold; mark all lower ones done to avoid duplicates
-# when usage jumps across multiple boundaries (e.g. 60% -> 87% skipping 70%)
+# Fire the highest newly-crossed threshold only: a jump across several boundaries
+# (e.g. 60% -> 87% over 70 and 85) yields one save, not one per boundary
 $trigger = $null
-if ($pct -ge 95 -and -not $state.t95) {
-    $state.t95 = $true; $state.t85 = $true; $state.t70 = $true
-    $trigger = "threshold_95pct_used"
-} elseif ($pct -ge 85 -and -not $state.t85) {
-    $state.t85 = $true; $state.t70 = $true
-    $trigger = "threshold_85pct_used"
-} elseif ($pct -ge 70 -and -not $state.t70) {
-    $state.t70 = $true
-    $trigger = "threshold_70pct_used"
+$crossed = @($thresholds | Where-Object { $_ -le $pct }) | Select-Object -Last 1
+if ($crossed -and $crossed -gt $state.firedPct) {
+    $state.firedPct = $crossed
+    $trigger = "threshold_${crossed}pct_used"
 }
 $state.lastPct = $pct
 
@@ -345,11 +459,21 @@ if ($cfg.save_on_weekly_threshold -and $pctWeek -ge $cfg.rate_limit_weekly_thres
 }
 
 if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null }
-$state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
+$nowEpoch = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$sessions[$sessionKey] = @{ firedPct = $state.firedPct; lastPct = $state.lastPct; seenAt = $nowEpoch }
+# Sessions not seen for 30 days are gone for good; drop them so the file cannot grow forever
+foreach ($k in @($sessions.Keys)) { if ($nowEpoch - $sessions[$k].seenAt -gt 2592000) { $sessions.Remove($k) } }
+[ordered]@{
+    sessions         = $sessions
+    t5h              = $state.t5h
+    last5hResetsAt   = $state.last5hResetsAt
+    tWeek            = $state.tWeek
+    lastWeekResetsAt = $state.lastWeekResetsAt
+} | ConvertTo-Json -Depth 4 | Out-File $stateFile -Encoding UTF8 -Force
 
 $pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
 
-# save_on_context_threshold=false (monitor-only install): the 70/85/95 state is still
+# save_on_context_threshold=false (monitor-only install): the threshold state is still
 # tracked above, but nothing is spawned and no marker is dropped. Same when
 # save-context.ps1 itself is absent: a monitor-only install has no Stop hook to
 # consume a marker, whatever a hand-edited config says.
@@ -373,14 +497,9 @@ if ($trigger) {
     # it has no access to the conversation. statusLine stdout is terminal-only and
     # invisible to the model, so leave a marker for stop-hook.ps1 - the one hook
     # whose stdout Claude Code feeds back - to turn into a decision:block.
-    $thresholdPct = switch ($trigger) {
-        "threshold_95pct_used" { 95 }
-        "threshold_85pct_used" { 85 }
-        default                { 70 }
-    }
     $pendingObj = [ordered]@{
         pct       = $pct
-        threshold = $thresholdPct
+        threshold = $crossed
         trigger   = $trigger
         createdAt = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     }
@@ -441,10 +560,57 @@ function Format-Tokens($t) {
     return "$t"
 }
 
-# Budget always in k (e.g. 200k, 1000k) so the used/total pair reads on one scale
+# Always in k (e.g. 167k, 467k) so the used/total pair reads on one scale
 function Format-Budget($t) {
     if ($t -ge 1000) { return "$([int]($t/1000))k" }
     return "$t"
+}
+
+# "claude-haiku-5-5" -> "Haiku 5.5", "haiku" -> "Haiku", "claude-opus-4-6[1m]" -> "Opus 4.6"
+function Format-ModelName([string]$Model) {
+    $words = @(); $nums = @()
+    foreach ($p in (($Model -replace '^claude-', '' -replace '\[.*\]$', '') -split '-')) {
+        if (-not $p -or $p -match '^\d{8}$') { continue }   # 8 digits = release date
+        if ($p -match '^\d+$') { $nums += $p } else { $words += $p }
+    }
+    $name = $words -join ' '
+    if ($name) { $name = $name.Substring(0, 1).ToUpper() + $name.Substring(1) }
+    return (@($name, ($nums -join '.')) | Where-Object { $_ }) -join ' '
+}
+
+# Models of the subagents still running in this session, as " + Haiku 5.5 + 2x Opus 5.6".
+# The payload only describes the main session. Each subagent writes
+# <transcript minus .jsonl>\subagents\agent-<id>.meta.json with its model, and gets
+# finished=true there when it ends. That layout is Claude Code internals, not a
+# documented contract - so any surprise here means "no suffix", never a broken bar.
+function Get-SubagentModelSuffix([string]$TranscriptPath) {
+    try {
+        if (-not $TranscriptPath) { return "" }
+        $dir = Join-Path ($TranscriptPath -replace '\.jsonl$', '') "subagents"
+        if (-not (Test-Path -LiteralPath $dir)) { return "" }
+
+        # An interrupted subagent never gets finished=true, so one whose meta and transcript
+        # have both been untouched for 15 minutes counts as gone. Timestamps first, and
+        # .NET rather than Get-ChildItem: a session with hundreds of finished subagents
+        # must not slow the bar down, so old files are never opened.
+        $di     = [System.IO.DirectoryInfo]::new($dir)
+        $cutoff = (Get-Date).AddMinutes(-15)
+        $fresh  = @{}
+        foreach ($f in $di.GetFiles("agent-*.jsonl"))     { if ($f.LastWriteTime -ge $cutoff) { $fresh[$f.Name.Substring(0, $f.Name.Length - 6) + ".meta.json"] = $true } }
+        foreach ($f in $di.GetFiles("agent-*.meta.json")) { if ($f.LastWriteTime -ge $cutoff) { $fresh[$f.Name] = $true } }
+
+        $counts = @{}
+        foreach ($name in $fresh.Keys) {
+            $m = $null
+            try { $m = Get-Content -LiteralPath (Join-Path $dir $name) -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
+            if ($null -eq $m -or $m.finished -eq $true -or $m.model -isnot [string]) { continue }
+            $label = Format-ModelName $m.model
+            if ($label) { $counts[$label] = 1 + [int]$counts[$label] }
+        }
+        if ($counts.Count -eq 0) { return "" }
+        $labels = foreach ($n in ($counts.Keys | Sort-Object)) { if ($counts[$n] -gt 1) { "$($counts[$n])x $n" } else { $n } }
+        return " + " + (@($labels) -join " + ")
+    } catch { return "" }
 }
 
 # ── Progress bar ───────────────────────────────────────────────────────────
@@ -473,7 +639,7 @@ $alert = if ($pct -ge 95) { "$e[31mCRIT$reset" } `
 # "$1,234" for 1.234 USD on pt-BR. The amount is USD, so the separator is a dot.
 $costStr = '$' + ([double]$cost).ToString("F3", [System.Globalization.CultureInfo]::InvariantCulture)
 $tokStr  = Format-Tokens $tokensUsed
-if ($budgetTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $budgetTokens)" }
+if ($triggerTokens -gt 0) { $tokStr = "$tokStr/$(Format-Budget $triggerTokens)" }
 
 $parts = @()
 if ($cfg.show_repo    -and $repo)   { $parts += "${bold}$e[33m${repo}$reset" }
@@ -485,7 +651,7 @@ if ($cfg.show_reset) { $rateStr += "reset ${resetStr}" }
 if ($rateStr.Count -gt 0) { $parts += ($rateStr -join "  ") }
 if ($cfg.show_week)  { $parts += "$e[34mWeek: ${pctWeek}%$reset" }
 if ($cfg.show_cost)  { $parts += "$e[33m${costStr}$reset" }
-if ($cfg.show_model) { $parts += "$e[36m${model}$reset" }
+if ($cfg.show_model) { $parts += "$e[36m${model}$(Get-SubagentModelSuffix ([string]$json.transcript_path))$reset" }
 
 foreach ($line in $saveNotify) { Write-Host $line }
 Write-Host ($parts -join " ${dim}|$reset ")
@@ -865,7 +1031,7 @@ saved_at: [timestamp ISO]
 # Context -- [nome do projeto]
 
 > Saved at: [timestamp ISO]
-> Trigger: [manual | threshold_70pct_used | threshold_85pct_used | threshold_95pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
+> Trigger: [manual | threshold_<N>pct_used | threshold_5h_ratelimit | threshold_weekly_ratelimit | pre_compact]
 
 ## Git Log (last 15)
 [saída de git log --oneline -15, dentro de bloco de código]
@@ -938,6 +1104,9 @@ $newSettings = [ordered]@{
     statusLine = [ordered]@{
         type    = "command"
         command = "powershell -NoProfile -NonInteractive -File `"$statuslineHook`""
+        # Seconds. The bar otherwise only re-runs on main-session events and goes quiet
+        # while that session waits on subagents - when their models are worth showing.
+        refreshInterval = 10
     }
     hooks = [ordered]@{ PostToolUse = $worktreeSyncEntry }
 }
@@ -1110,7 +1279,7 @@ Write-Host "Status bar format:"
 Write-Host "  repo (branch) | level [bar] pct% (used/total) | 5h: Xtok (Y%) | Week: Xtok (Z%) | cost | model"
 Write-Host ""
 if ($InstallHooks) {
-Write-Host "Thresholds: at 70%, 85%, 95% of context used, Claude is asked (via the Stop hook)"
+Write-Host "Thresholds: at 70%, 85%, 95% of context used (context_thresholds_pct in monitor-config.json), Claude is asked (via the Stop hook)"
 Write-Host "            to rewrite CONTEXT.md with the real session state, not placeholders."
 Write-Host "Rate-limit alerts: 5h and weekly, default 96% (rate_limit_5h_threshold_pct /"
 Write-Host "                   rate_limit_weekly_threshold_pct in monitor-config.json)"

@@ -1,6 +1,6 @@
 # Token Monitor Tests
 
-Automated tests for Claude Code Token Monitor v3.7 using **Pester v5**. 131 tests.
+Automated tests for Claude Code Token Monitor v3.9 using **Pester v5**. 203 tests.
 
 ## Quick start
 
@@ -18,7 +18,9 @@ tests/
 ├── helpers/
 │   └── New-TestPayload.ps1             # JSON payload builder
 ├── Invoke-StatuslineMonitor.Tests.ps1  # pct calculation, alert levels, cost, rate limits, context/weekly markers
-├── Invoke-ThresholdLogic.Tests.ps1     # 70/85/95% state machine
+├── Invoke-ThresholdLogic.Tests.ps1     # context threshold state machine (configurable list, firedPct, re-arm)
+├── Invoke-AutocompactWindow.Tests.ps1  # auto-compact window resolution and percentage against the trigger
+├── Invoke-SubagentModels.Tests.ps1     # models of running subagents in the model segment
 ├── Invoke-SaveContext.Tests.ps1        # CONTEXT.md creation, prose preserve and log appending
 ├── Invoke-StopHook.Tests.ps1           # marker files -> decision:block (context, 5h, weekly)
 ├── Invoke-Installer.Tests.ps1          # install-v3.ps1: files, merge logic, -NoHooks mode, hook sync with repo
@@ -52,6 +54,13 @@ Invoke-Pester -Path tests\Invoke-StatuslineMonitor.Tests.ps1 -Output Detailed
 - `New-TestPayload.ps1` must mirror the real statusLine payload field names. It emits
   `context_window_size`; a stale name there silently zeroes the budget and fails every
   percentage, alert-level and threshold test at once.
+- `statusline-monitor.ps1` reads Claude Code's own settings to find the auto-compact
+  window. Every suite that runs it points `CLAUDE_CONFIG_DIR` and
+  `CLAUDE_MONITOR_MANAGED_SETTINGS` at temp paths and clears
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, so the developer's `~/.claude/settings.json` cannot
+  change a result. (`ProgramFiles` cannot be redirected: Windows resets it per process.)
+  Legacy fixtures set `autocompact_buffer_tokens: 0` so a 200K payload still measures
+  against 200000.
 - The hooks sum `total_input_tokens` + `total_output_tokens` only — the `cache_*` fields
   are already included in the former, so tests must not add them on top.
 - Test results are written to `tests\TestResults.xml` (NUnit XML format) for

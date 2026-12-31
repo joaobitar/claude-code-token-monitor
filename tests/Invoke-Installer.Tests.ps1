@@ -68,6 +68,13 @@ Describe "install-v3.ps1 - settings.json" {
         $s = Get-Content (Join-Path $Script:TmpClean ".claude\settings.json") -Raw | ConvertFrom-Json
         $s.statusLine.type | Should -Be "command"
     }
+
+    It "settings.json statusLine refreshes every 10 seconds" {
+        # Without a timer the bar goes quiet while the main session waits on subagents,
+        # which is exactly when the subagent models are worth showing.
+        $s = Get-Content (Join-Path $Script:TmpClean ".claude\settings.json") -Raw | ConvertFrom-Json
+        $s.statusLine.refreshInterval | Should -Be 10
+    }
 }
 
 Describe "install-v3.ps1 - hook files" {
@@ -144,6 +151,14 @@ Describe "install-v3.ps1 - monitor-config.json" {
         $Script:CleanCfg.save_on_weekly_threshold        | Should -BeTrue
         $Script:CleanCfg.rate_limit_weekly_threshold_pct | Should -Be 96
     }
+
+    It "defaults autocompact_buffer_tokens to 33000" {
+        $Script:CleanCfg.autocompact_buffer_tokens | Should -Be 33000
+    }
+
+    It "defaults context_thresholds_pct to 70, 85, 95" {
+        @($Script:CleanCfg.context_thresholds_pct) | Should -Be @(70, 85, 95)
+    }
 }
 
 Describe "install-v3.ps1 - generated hooks match the repo hooks" {
@@ -196,6 +211,7 @@ Describe "install-v3.ps1 - monitor-only install (-NoHooks)" {
     It "writes settings.json with statusLine and only the worktree-sync hook" {
         $s = Get-Content (Join-Path $Script:TmpNoHooks ".claude\settings.json") -Raw | ConvertFrom-Json
         $s.statusLine.type | Should -Be "command"
+        $s.statusLine.refreshInterval | Should -Be 10
         @($s.hooks.PSObject.Properties.Name) | Should -Be @("PostToolUse")
         ($s | ConvertTo-Json -Depth 10) | Should -Match 'post-worktree-sync\.ps1'
         ($s | ConvertTo-Json -Depth 10) | Should -Not -Match 'stop-hook\.ps1'
@@ -240,6 +256,8 @@ Describe "install-v3.ps1 - switching a full install to monitor-only" {
         $cfgPath = Join-Path $Script:TmpDowngrade ".claude\monitor-config.json"
         $c = Get-Content $cfgPath -Raw | ConvertFrom-Json
         $c.show_cost = $false
+        $c | Add-Member -NotePropertyName autocompact_buffer_tokens -NotePropertyValue 20000 -Force
+        $c | Add-Member -NotePropertyName context_thresholds_pct -NotePropertyValue @(93) -Force
         $c | ConvertTo-Json | Out-File $cfgPath -Encoding UTF8
 
         Invoke-Installer -TargetDir $Script:TmpDowngrade -ExtraArgs "-NoHooks" | Out-Null
@@ -273,6 +291,8 @@ Describe "install-v3.ps1 - switching a full install to monitor-only" {
         $Script:DownCfg.save_on_5h_threshold      | Should -BeFalse
         $Script:DownCfg.save_on_weekly_threshold  | Should -BeFalse
         $Script:DownCfg.show_cost                 | Should -BeFalse
+        $Script:DownCfg.autocompact_buffer_tokens | Should -Be 20000
+        @($Script:DownCfg.context_thresholds_pct) | Should -Be @(93)
     }
 
     It "a later full install turns save_on_* back on" {
@@ -282,6 +302,8 @@ Describe "install-v3.ps1 - switching a full install to monitor-only" {
         $c.save_on_5h_threshold      | Should -BeTrue
         $c.save_on_weekly_threshold  | Should -BeTrue
         $c.show_cost                 | Should -BeFalse
+        $c.autocompact_buffer_tokens | Should -Be 20000
+        @($c.context_thresholds_pct) | Should -Be @(93)
         Join-Path $Script:TmpDowngrade ".claude\hooks\stop-hook.ps1" | Should -Exist
     }
 }
@@ -313,6 +335,7 @@ Describe "install-v3.ps1 - reinstall behaviour" {
     It "settings.json still has statusLine after reinstall merge" {
         $s = Get-Content (Join-Path $Script:TmpReinstall ".claude\settings.json") -Raw | ConvertFrom-Json
         $s.statusLine | Should -Not -BeNullOrEmpty
+        $s.statusLine.refreshInterval | Should -Be 10
     }
 
     It "settings.json still has hooks after reinstall merge" {
