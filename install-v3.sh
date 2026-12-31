@@ -266,14 +266,15 @@ def subagent_suffix(transcript_path):
         if not os.path.isdir(sub_dir): return ""
         with os.scandir(sub_dir) as it:
             times = {e.name: e.stat().st_mtime for e in it if e.name.startswith("agent-") and e.is_file()}
-        # An interrupted subagent never gets finished=true, so one that has not written
-        # for 15 minutes counts as gone. Timestamps first: old metas are never parsed.
+        # An interrupted subagent never gets finished=true, so one whose meta and transcript
+        # have both been untouched for 15 minutes counts as gone. Timestamps first: old
+        # metas are never opened.
         import time
         cutoff = time.time() - 15 * 60
         counts = {}
         for name, mtime in times.items():
             if not name.endswith(".meta.json"): continue
-            if times.get(name[:-len(".meta.json")] + ".jsonl", mtime) < cutoff: continue
+            if max(mtime, times.get(name[:-len(".meta.json")] + ".jsonl", 0)) < cutoff: continue
             try:
                 with open(os.path.join(sub_dir, name), encoding="utf-8-sig") as f: m = json.load(f)
             except Exception:

@@ -567,25 +567,23 @@ function Get-SubagentModelSuffix([string]$TranscriptPath) {
         $dir = Join-Path ($TranscriptPath -replace '\.jsonl$', '') "subagents"
         if (-not (Test-Path -LiteralPath $dir)) { return "" }
 
-        $files = @(Get-ChildItem -LiteralPath $dir -Filter "agent-*" -File)
-        $times = @{}
-        foreach ($f in $files) { $times[$f.Name] = $f.LastWriteTime }
-
-        # An interrupted subagent never gets finished=true, so one that has not written
-        # for 15 minutes counts as gone. Timestamps first: old metas are never parsed,
-        # which keeps a session with hundreds of finished subagents cheap.
+        # An interrupted subagent never gets finished=true, so one whose meta and transcript
+        # have both been untouched for 15 minutes counts as gone. Timestamps first, and
+        # .NET rather than Get-ChildItem: a session with hundreds of finished subagents
+        # must not slow the bar down, so old files are never opened.
+        $di     = [System.IO.DirectoryInfo]::new($dir)
         $cutoff = (Get-Date).AddMinutes(-15)
+        $fresh  = @{}
+        foreach ($f in $di.GetFiles("agent-*.jsonl"))     { if ($f.LastWriteTime -ge $cutoff) { $fresh[$f.Name.Substring(0, $f.Name.Length - 6) + ".meta.json"] = $true } }
+        foreach ($f in $di.GetFiles("agent-*.meta.json")) { if ($f.LastWriteTime -ge $cutoff) { $fresh[$f.Name] = $true } }
+
         $counts = @{}
-        foreach ($f in $files) {
-            if ($f.Name -notlike "*.meta.json") { continue }
-            $jsonl = ($f.Name -replace '\.meta\.json$', '') + ".jsonl"
-            $stamp = if ($times.ContainsKey($jsonl)) { $times[$jsonl] } else { $f.LastWriteTime }
-            if ($stamp -lt $cutoff) { continue }
+        foreach ($name in $fresh.Keys) {
             $m = $null
-            try { $m = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+            try { $m = Get-Content -LiteralPath (Join-Path $dir $name) -Raw -ErrorAction Stop | ConvertFrom-Json } catch { continue }
             if ($null -eq $m -or $m.finished -eq $true -or $m.model -isnot [string]) { continue }
-            $name = Format-ModelName $m.model
-            if ($name) { $counts[$name] = 1 + [int]$counts[$name] }
+            $label = Format-ModelName $m.model
+            if ($label) { $counts[$label] = 1 + [int]$counts[$label] }
         }
         if ($counts.Count -eq 0) { return "" }
         $labels = foreach ($n in ($counts.Keys | Sort-Object)) { if ($counts[$n] -gt 1) { "$($counts[$n])x $n" } else { $n } }

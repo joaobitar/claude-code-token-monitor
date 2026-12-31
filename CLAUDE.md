@@ -10,9 +10,9 @@ Sistema de monitoramento de tokens para Claude Code CLI. Instala hooks que:
 5. Ao cruzar um limite configurável (default 96%) do rate limit de 5h, salvam `CONTEXT.md` e forçam Claude a avisar o usuário e perguntar sobre agendar reinício automático (Stop hook)
 6. Ao cruzar um limite configurável (default 96%) do rate limit semanal, salvam `CONTEXT.md` e forçam Claude a avisar o usuário com a data/hora em que a janela renova (Stop hook, sem pergunta de reinício)
 
-**Versão atual**: 3.8 — a barra e os thresholds de contexto passam a ser medidos contra o **gatilho de compactação automática** do Claude Code (janela de autocompact resolvida a cada refresh a partir de env var e settings, menos `autocompact_buffer_tokens`), não contra `context_window_size`; os thresholds viram configuráveis (`context_thresholds_pct`, 1 a 3 valores, default `[70, 85, 95]`); o estado `t70`/`t85`/`t95` vira um inteiro `firedPct`; e os thresholds rearmam depois de uma compactação. Suíte foi de 131 para 181 testes.
+**Versão atual**: 3.9 — o segmento de modelo da barra mostra também os modelos dos **subagentes rodando** (`Fable 5.2 + 2x Haiku 5.5`), lidos dos `agent-<id>.meta.json` que o Claude Code grava ao lado do transcript da sessão; e os instaladores gravam `"refreshInterval": 10` no `statusLine`, porque a barra só reexecuta em eventos da sessão principal. Suíte foi de 181 para 200 testes.
 
-**Versão anterior**: 3.7 — alerta de rate limit **semanal** espelhando o de 5h (`save_on_weekly_threshold`, `rate_limit_weekly_threshold_pct`, marcador `pending-weekly-alert.json`, estado `tWeek`/`lastWeekResetsAt`); nova chave `save_on_context_threshold` que desliga o save de 70/85/95% sem mexer no display; e **modo monitor-only** no instalador (pergunta `Install the CONTEXT.md hooks? [Y/n]`, ou `-NoHooks` / `--no-hooks`), que instala só a barra de status e grava os três `save_on_*` como `false`. Suíte foi de 89 para 131 testes, incluindo um que compara os hooks gerados pelo instalador com os do repo.
+**Versão anterior**: 3.8 — a barra e os thresholds de contexto passam a ser medidos contra o **gatilho de compactação automática** do Claude Code (janela de autocompact resolvida a cada refresh a partir de env var e settings, menos `autocompact_buffer_tokens`), não contra `context_window_size`; os thresholds viram configuráveis (`context_thresholds_pct`, 1 a 3 valores, default `[70, 85, 95]`); o estado `t70`/`t85`/`t95` vira um inteiro `firedPct`; e os thresholds rearmam depois de uma compactação. Suíte foi de 131 para 181 testes.
 
 ---
 
@@ -176,6 +176,19 @@ Valores aceitos (`ConvertTo-WindowTokens`): número, `500k`/`1M`, `100`–`1000`
 - `--autocompact` (flag de linha de comando) não é lido: exigiria inspecionar o processo pai a cada refresh
 - `CLAUDE_MONITOR_MANAGED_SETTINGS` (caminho completo do arquivo managed) existe só para a suíte: o Windows reseta `ProgramFiles` em todo processo filho, então não dá para redirecioná-lo num teste
 
+### Modelos dos subagentes na barra (v3.9)
+
+**O problema**: o payload do statusLine só descreve a sessão principal — `model` é sempre o dela, e nenhum campo identifica subagente (verificado com dump numa sessão com subagente rodando: 3 refreshes em 4,5 minutos, todos com o modelo principal). Não há como saber qual subagente está aberto na tela.
+
+**A solução**: `Get-SubagentModelSuffix` deriva `<transcript_path sem .jsonl>\subagents` e lê os `agent-<id>.meta.json` dali. Cada meta tem `model` (o alias pedido na chamada, como `haiku`, ou o id completo, como `claude-haiku-5-5`) e ganha `"finished": true` quando o subagente termina. O sufixo ` + Haiku 5.5 + 2x Opus 5.6` é colado no segmento de modelo; `Format-ModelName` faz a conversão do nome.
+
+- **Rodando** = meta sem `finished: true` **e** meta ou `.jsonl` modificado nos últimos 15 minutos. A janela existe porque subagente interrompido nunca recebe `finished`.
+- **Só timestamps para os antigos**: os arquivos velhos nunca são abertos (`DirectoryInfo.GetFiles`, não `Get-ChildItem`). Uma sessão longa acumula centenas de metas; medido com 200 antigos + 2 ativos: sem subagente ativo o custo é zero, com ativos fica em +45 a +80 ms por refresh.
+- **Formato não documentado**: é interno do Claude Code. Tudo dentro de `try/catch`; qualquer surpresa = sem sufixo, barra igual à de antes.
+- **`refreshInterval: 10`** no `statusLine` (gravado pelos instaladores nos dois modos): sem timer, a barra fica parada enquanto a sessão principal espera os subagentes — exatamente quando o sufixo importa. A doc do Claude Code recomenda o campo para esse caso.
+- `subagentStatusLine` existe no binário do Claude Code, não é documentado e está marcado como obsoleto. Não use.
+- No `.sh`, só o caminho python (`subagent_suffix`); o fallback jq mostra só o modelo principal.
+
 ### Resolução de paths
 
 Todos os paths são derivados de `$PSScriptRoot` (path absoluto do script em execução):
@@ -264,7 +277,7 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 ```
 
-181 testes em 6 arquivos. Regras dos testes:
+200 testes em 7 arquivos. Regras dos testes:
 - `Invoke-Installer.Tests.ps1` compara os hooks gerados pelo instalador com os de `.claude/hooks/` (`statusline-monitor.ps1` e `stop-hook.ps1`). Se você editar um hook e esquecer o instalador (ou vice-versa), esse teste falha — é a rede de segurança da regra "edite os dois".
 - `tests/helpers/New-TestPayload.ps1` monta o payload — mantenha os nomes de campo iguais aos do payload real (`context_window_size`, não `budget_tokens`). Divergência aqui faz todo teste de porcentagem passar a ver budget 0 e falhar em bloco.
 - Os testes que executam `statusline-monitor.ps1` ou `stop-hook.ps1` copiam o script para um `.claude/hooks/` temporário com `monitor-config.json` próprio. Nunca rode o script do repo real numa asserção: `$PSScriptRoot` faria ele ler a config da máquina do dev (ex: `show_cost: false`), escrever `threshold-state.json` no projeto e consumir marcadores de verdade.
@@ -304,6 +317,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 - Não transforme os `save_on_*` em "preservados no reinstall" como os `show_*` — eles pertencem ao modo de instalação (ver "Configuração de display"). Quem quiser desligar uma feature sem reinstalar edita o JSON; quem reinstala escolhe o modo
 - Não volte a medir a barra ou os thresholds contra `context_window_size`. É a janela máxima do modelo, não o ponto onde a sessão compacta; em modelos 1M isso mata o save por threshold (ver "Cálculo de porcentagem")
 - Não amarre os rótulos `ATN`/`WARN`/`CRIT` a `context_thresholds_pct` — com 1 threshold não há como mapear 3 rótulos, e foi decisão explícita mantê-los fixos
+- Não leia o transcript do subagente (`agent-<id>.jsonl`) a cada refresh para descobrir a versão do modelo — são centenas de KB por subagente e o hook roda a cada 10 s. O `meta.json` tem ~300 bytes; o preço é mostrar `Haiku` em vez de `Haiku 5.5` quando a chamada usou alias
+- Não remova o `refreshInterval` do `statusLine` gerado pelos instaladores sem tirar junto os modelos de subagente: um depende do outro
 - Não faça o `stop-hook.ps1` calcular pct sozinho — ele não tem `context_window` nem `rate_limits` no payload; ele só consome os marcadores que o `statusline-monitor.ps1` escreveu
 - **Não volte a gerar as seções de prosa do `CONTEXT.md` dentro do script.** Já foi tentado até a v3.5 e é o bug que a v3.6 conserta: o script não vê a conversa, então o resultado é sempre `[placeholder]` — e, com `-Force`, destruindo o que Claude tinha escrito. Se precisar de mais conteúdo no arquivo, mude o `reason` do `stop-hook.ps1`, não o template do script.
 - Não mude os nomes das seções em só um dos lados (`save-context.ps1` / `save-context.sh` / `.claude/commands/save-context.md`) — o preserve casa por nome, e divergência faz a prosa ser perdida silenciosamente no próximo save

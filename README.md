@@ -10,6 +10,7 @@ Sistema de monitoramento de tokens para Claude Code CLI com save-context automá
 - Porcentagem de uso do contexto medida contra o ponto em que o Claude Code **compacta a sessão**, não contra a janela máxima do modelo: 100% na barra = a compactação roda agora
 - Barra de progresso colorida: verde → amarelo → vermelho
 - Uso de rate limit nas últimas 5h e na semana, horário de reset, custo e modelo
+- Com subagentes rodando, o modelo de cada um aparece ao lado do principal: `Fable 5.2 + 2x Haiku 5.5`
 
 **Save-context automático — com conteúdo real, não placeholders**
 - Dispara em 70%, 85% e 95% por default — você escolhe de 1 a 3 pontos em `context_thresholds_pct` (ex.: `[90, 95, 97]`, ou só `[93]`)
@@ -125,7 +126,18 @@ token_monitor (master) | ATN [###############-----] 73% (340k/467k) | 5h: 45%  r
 | `reset HH:MM` | `show_reset` | Horário de reset do rate limit |
 | `Week: X%` | `show_week` | Uso do rate limit semanal |
 | `$X.XXX` | `show_cost` | Custo total da sessão (relevante para planos de API) |
-| `model` | `show_model` | Modelo em uso |
+| `model` | `show_model` | Modelo da sessão principal e, enquanto houver subagentes rodando, o modelo deles (`Fable 5.2 + Haiku 5.5`) |
+
+### Modelos dos subagentes
+
+O Claude Code só informa ao status line o modelo da sessão principal. Para mostrar os subagentes, o monitor lê os arquivos que o próprio Claude Code grava para cada um, ao lado do transcript da sessão (`<sessão>/subagents/agent-<id>.meta.json`):
+
+- Aparecem os subagentes **ainda rodando**: sem `finished: true` no arquivo e com atividade nos últimos 15 minutos (um subagente interrompido nunca é marcado como terminado; a janela de 15 minutos tira ele da barra).
+- Vários subagentes no mesmo modelo são agrupados: `2x Haiku 5.5`. Um subagente no mesmo modelo da sessão principal aparece como `Fable 5.2 + Fable 5.2`.
+- O nome vem do que foi pedido na chamada: um subagente lançado com o alias `haiku` aparece como `Haiku`, sem versão.
+- O instalador grava `"refreshInterval": 10` no `statusLine`. Sem isso a barra só é redesenhada em eventos da sessão principal, e fica parada justamente enquanto ela espera os subagentes. O custo é uma execução do hook a cada 10 segundos.
+- Esse formato de arquivo é interno do Claude Code, sem documentação. Se mudar numa versão futura, a barra volta a mostrar só o modelo principal — não quebra.
+- No `statusline-monitor.sh` isso depende de `python3`; no fallback `jq` aparece só o modelo principal.
 
 ---
 
@@ -350,6 +362,11 @@ Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: cr
 - Confirme `save_on_context_threshold: true` em `monitor-config.json`; reinstalar em modo completo liga de volta
 - Confira `context_thresholds_pct`: valores fora de 1–100 são ignorados
 - Se já disparou neste ciclo, `threshold-state.json` tem `firedPct` igual ao threshold — só rearma em nova sessão ou depois de uma compactação
+
+**Modelo do subagente não aparece**
+- Confirme que `.claude/settings.json` tem `"refreshInterval": 10` dentro de `statusLine` (reinstale para gravar). Sem ele a barra não atualiza enquanto a sessão principal espera
+- Confirme `show_model: true` em `monitor-config.json`
+- O subagente só aparece enquanto roda; um que terminou some no refresh seguinte
 
 **Reinstalar / atualizar**
 ```powershell

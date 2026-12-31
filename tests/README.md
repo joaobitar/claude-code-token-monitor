@@ -1,6 +1,6 @@
 # Token Monitor Tests
 
-Automated tests for Claude Code Token Monitor v3.8 using **Pester v5**. 181 tests.
+Automated tests for Claude Code Token Monitor v3.8 using **Pester v5**. 200 tests.
 
 ## Quick start
 
@@ -20,6 +20,7 @@ tests/
 ├── Invoke-StatuslineMonitor.Tests.ps1  # pct calculation, alert levels, cost, rate limits, context/weekly markers
 ├── Invoke-ThresholdLogic.Tests.ps1     # context threshold state machine (configurable list, firedPct, re-arm)
 ├── Invoke-AutocompactWindow.Tests.ps1  # auto-compact window resolution and percentage against the trigger
+├── Invoke-SubagentModels.Tests.ps1     # models of running subagents in the model segment
 ├── Invoke-SaveContext.Tests.ps1        # CONTEXT.md creation, prose preserve and log appending
 ├── Invoke-StopHook.Tests.ps1           # marker files -> decision:block (context, 5h, weekly)
 ├── Invoke-Installer.Tests.ps1          # install-v3.ps1: files, merge logic, -NoHooks mode, hook sync with repo
