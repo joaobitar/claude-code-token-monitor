@@ -10,7 +10,7 @@ Sistema de monitoramento de tokens para Claude Code CLI. Instala hooks que:
 5. Ao cruzar um limite configurável (default 96%) do rate limit de 5h, salvam `CONTEXT.md` e forçam Claude a avisar o usuário e perguntar sobre agendar reinício automático (Stop hook)
 6. Ao cruzar um limite configurável (default 96%) do rate limit semanal, salvam `CONTEXT.md` e forçam Claude a avisar o usuário com a data/hora em que a janela renova (Stop hook, sem pergunta de reinício)
 
-**Versão atual**: 3.9 — o segmento de modelo da barra mostra também os modelos dos **subagentes rodando** (`Fable 5.2 + 2x Haiku 5.5`), lidos dos `agent-<id>.meta.json` que o Claude Code grava ao lado do transcript da sessão; e os instaladores gravam `"refreshInterval": 10` no `statusLine`, porque a barra só reexecuta em eventos da sessão principal. Suíte foi de 181 para 200 testes.
+**Versão atual**: 3.9 — o segmento de modelo da barra mostra também os modelos dos **subagentes rodando** (`Fable 5.2 + 2x Haiku 5.5`), lidos dos `agent-<id>.meta.json` que o Claude Code grava ao lado do transcript da sessão; e os instaladores gravam `"refreshInterval": 10` no `statusLine`, porque a barra só reexecuta em eventos da sessão principal. Suíte foi de 181 para 203 testes.
 
 **Versão anterior**: 3.8 — a barra e os thresholds de contexto passam a ser medidos contra o **gatilho de compactação automática** do Claude Code (janela de autocompact resolvida a cada refresh a partir de env var e settings, menos `autocompact_buffer_tokens`), não contra `context_window_size`; os thresholds viram configuráveis (`context_thresholds_pct`, 1 a 3 valores, default `[70, 85, 95]`); o estado `t70`/`t85`/`t95` vira um inteiro `firedPct`; e os thresholds rearmam depois de uma compactação. Suíte foi de 131 para 181 testes.
 
@@ -94,10 +94,9 @@ Claude Code (/save-context)
 ### Regras de threshold (contexto: `context_thresholds_pct`, default 70/85/95%)
 
 - Os thresholds vêm de `monitor-config.json` → `context_thresholds_pct`: lista (ou número solto) com 1 a 3 inteiros de 1 a 100. `ConvertTo-ThresholdList` normaliza: descarta inválidos e `bool`, colapsa duplicatas, ordena, fica com os 3 maiores; se não sobra nada, vale `70, 85, 95`
-- Estado persistido em `.claude/threshold-state.json` como **um inteiro**, `firedPct` = maior threshold já disparado no ciclo (`0` = nenhum). Não existem mais `t70`/`t85`/`t95`; um state file antigo é lido como `firedPct = 0` (no máximo um save repetido após o upgrade)
+- Estado persistido em `.claude/threshold-state.json`, **por sessão**: `sessions.<session_id>` = `{firedPct, lastPct, seenAt}` (`_` quando o payload não traz `session_id`). `firedPct` é um inteiro = maior threshold já disparado no ciclo (`0` = nenhum). O arquivo é por projeto, e duas sessões abertas no mesmo projeto não podem zerar nem redisparar uma à outra — com o `refreshInterval` da v3.9 isso viraria um save de `CONTEXT.md` a cada 10 s. Os campos de rate limit (`t5h`, `tWeek`, ...) continuam globais: rate limit é da conta. Sessões não vistas há 30 dias são removidas do arquivo. Um arquivo pré-v3.9 (`firedPct`/`lastPct` no topo) vira o estado da sessão que o ler primeiro. Não existem mais `t70`/`t85`/`t95`; um state file antigo é lido como `firedPct = 0` (no máximo um save repetido após o upgrade)
 - Dispara quando o maior threshold `≤ pct` é maior que `firedPct`. Isso é a regra antiga ("dispara o mais alto cruzado, marca os menores como feitos") com um número só: 60% → 87% dispara apenas o 85
 - `firedPct` volta a `0` em dois casos: **nova sessão** (`lastPct > 20` e `pct < 5`) e **compactação** (`lastPct ≥ min` e `pct < min − 20`, `min` = menor threshold; no default, de ≥ 70% para < 50%). O segundo existe porque uma sessão longa compacta mais de uma vez e cada ciclo precisa do seu save; subir `/autocompact` no meio da sessão cai na mesma regra, corretamente
-- A regra de compactação só vale quando o `session_id` do payload é o mesmo gravado no state (`sessionId`). O state file é por projeto: sem isso, duas sessões abertas no mesmo projeto (uma em 86%, outra em 10%) rearmavam uma à outra e o save disparava a cada alternância
 - O trigger é `threshold_<N>pct_used` e o marcador leva `threshold = N`. `stop-hook.ps1` e `save-context.ps1` tratam os dois como texto livre — não criem lista fixa de nomes
 - Os rótulos `ATN`/`WARN`/`CRIT` e o gradiente da barra continuam em 70/85/95 **fixos de propósito**: são display, não gatilho de save
 - Em reinstall, o state file é deletado → todos os thresholds disparam do zero
@@ -277,7 +276,7 @@ Payload do `Stop` hook continua sem `context_window`/`rate_limits` — por isso 
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/Run-Tests.ps1
 ```
 
-200 testes em 7 arquivos. Regras dos testes:
+203 testes em 7 arquivos. Regras dos testes:
 - `Invoke-Installer.Tests.ps1` compara os hooks gerados pelo instalador com os de `.claude/hooks/` (`statusline-monitor.ps1` e `stop-hook.ps1`). Se você editar um hook e esquecer o instalador (ou vice-versa), esse teste falha — é a rede de segurança da regra "edite os dois".
 - `tests/helpers/New-TestPayload.ps1` monta o payload — mantenha os nomes de campo iguais aos do payload real (`context_window_size`, não `budget_tokens`). Divergência aqui faz todo teste de porcentagem passar a ver budget 0 e falhar em bloco.
 - Os testes que executam `statusline-monitor.ps1` ou `stop-hook.ps1` copiam o script para um `.claude/hooks/` temporário com `monitor-config.json` próprio. Nunca rode o script do repo real numa asserção: `$PSScriptRoot` faria ele ler a config da máquina do dev (ex: `show_cost: false`), escrever `threshold-state.json` no projeto e consumir marcadores de verdade.

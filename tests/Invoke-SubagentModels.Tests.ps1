@@ -139,6 +139,14 @@ Describe "statusline-monitor.ps1 - subagent models" {
         Invoke-Bar | Should -Match '\| Fable 5\.2$'
     }
 
+    It "a long-running subagent (meta 20 minutes old, transcript still being written) is shown" {
+        # The meta is written once, at the start: after 15 minutes only the transcript's
+        # timestamp says the subagent is alive.
+        New-Subagent -Id a1 -Model 'claude-haiku-5-5' -AgeMinutes 20
+        (Get-Item (Join-Path $Script:SubDir "agent-a1.jsonl")).LastWriteTime = Get-Date
+        Invoke-Bar | Should -Match '\| Fable 5\.2 \+ Haiku 5\.5$'
+    }
+
     It "a subagent that has a meta but no transcript yet is shown" {
         New-Subagent -Id a1 -Model 'haiku' -NoTranscript
         Invoke-Bar | Should -Match '\| Fable 5\.2 \+ Haiku$'

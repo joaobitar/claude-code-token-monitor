@@ -60,6 +60,10 @@ Modelo principal sempre primeiro. Subagentes agrupados por modelo, com `Nx` quan
 - No `.sh`, só o caminho python lê subagentes; o fallback jq continua mostrando só o modelo principal.
 - Lê o `model` do `meta.json` (300 bytes), não o transcript (centenas de KB): quando a chamada pede um alias, a barra mostra `Haiku`, sem versão.
 
+## Correção pós-revisão (2026-12-31)
+
+O `refreshInterval` expôs um problema antigo: `threshold-state.json` é por projeto, e a regra de "nova sessão" (`lastPct > 20` e `pct < 5`) fazia uma segunda sessão recém-aberta zerar o estado da primeira. Com o timer, as duas se alternam a cada 10 s e o save de `CONTEXT.md` redisparava sem parar. O estado de contexto passou a ser guardado por sessão (`sessions.<session_id>` = `{firedPct, lastPct, seenAt}`), nos dois hooks; rate limit continua global.
+
 ## Para o implementador decidir
 
 - Estrutura da função de formatação do nome.

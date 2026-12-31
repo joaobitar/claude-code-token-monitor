@@ -226,7 +226,7 @@ O estado dos thresholds é persistido em `.claude/threshold-state.json`. A cada 
 1. Calcula `pct = Max(calcPct, apiPct)` contra o gatilho de compactação
 2. Lê os thresholds de `context_thresholds_pct` (default `70, 85, 95`)
 3. Pega o threshold mais alto que `pct` já alcançou (≥). Se ele for maior que `firedPct` — o maior threshold já disparado neste ciclo — dispara e grava `firedPct`
-4. Zera `firedPct` (rearma tudo) em dois casos: nova sessão (`pct` abaixo de 5% após ter sido > 20%) ou compactação (`pct` cai para mais de 20 pontos abaixo do menor threshold, vindo de cima dele — com o default, de ≥ 70% para < 50%). A regra de compactação só vale dentro da mesma sessão (`session_id`): duas sessões abertas no mesmo projeto dividem o `threshold-state.json`, e a porcentagem baixa de uma não rearma a outra
+4. Zera `firedPct` (rearma tudo) em dois casos: nova sessão (`pct` abaixo de 5% após ter sido > 20%) ou compactação (`pct` cai para mais de 20 pontos abaixo do menor threshold, vindo de cima dele — com o default, de ≥ 70% para < 50%). O estado é guardado por sessão (`sessions.<session_id>` no `threshold-state.json`): duas sessões abertas no mesmo projeto não zeram nem redisparam os thresholds uma da outra
 
 **Exemplo de pulo de boundary:**
 ```
@@ -361,7 +361,7 @@ Para testar o alerta de 5h isoladamente, sem esperar o rate limit real subir: cr
 **Save de contexto não dispara nos thresholds**
 - Confirme `save_on_context_threshold: true` em `monitor-config.json`; reinstalar em modo completo liga de volta
 - Confira `context_thresholds_pct`: valores fora de 1–100 são ignorados
-- Se já disparou neste ciclo, `threshold-state.json` tem `firedPct` igual ao threshold — só rearma em nova sessão ou depois de uma compactação
+- Se já disparou neste ciclo, `threshold-state.json` tem `firedPct` igual ao threshold em `sessions.<id da sessão>` — só rearma em nova sessão ou depois de uma compactação
 
 **Modelo do subagente não aparece**
 - Confirme que `.claude/settings.json` tem `"refreshInterval": 10` dentro de `statusLine` (reinstale para gravar). Sem ele a barra não atualiza enquanto a sessão principal espera

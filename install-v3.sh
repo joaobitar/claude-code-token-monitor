@@ -558,16 +558,23 @@ STATE_FILE="$CLAUDE_DIR/threshold-state.json"
 CFG_FILE="$CLAUDE_DIR/monitor-config.json"
 HOOKS_DIR_LOCAL="$CLAUDE_DIR/hooks"
 # fired_pct = highest context threshold already fired in this cycle (0 = none)
-fired_pct=0; last_pct=0; last_session=""; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
+# fired_pct/last_pct are kept per session_id under "sessions": the file is per project,
+# and two sessions open in the same project must not reset or re-fire each other - with
+# refreshInterval they would do it every few seconds. Rate limits are account-wide, so
+# their keys stay global.
+SESSION_KEY=${SESSION_ID//[^A-Za-z0-9_-]/}
+SESSION_KEY=${SESSION_KEY:-_}
+fired_pct=0; last_pct=0; t5h=false; last_5h_resets_at=0; tweek=false; last_week_resets_at=0
 if [ -f "$STATE_FILE" ] && command -v python3 &>/dev/null; then
-    read -r fired_pct last_pct t5h last_5h_resets_at tweek last_week_resets_at last_session <<< "$(python3 - "$STATE_FILE" <<'PY'
+    read -r fired_pct last_pct t5h last_5h_resets_at tweek last_week_resets_at <<< "$(python3 - "$STATE_FILE" "$SESSION_KEY" <<'PY'
 import sys, json
 try:
     with open(sys.argv[1]) as f: s = json.load(f)
-    print(int(s.get("firedPct",0)), int(s.get("lastPct",0)),
+    # A file written before v3.9 has firedPct/lastPct at the top level: it becomes this session's state
+    ent = (s["sessions"].get(sys.argv[2]) or {}) if isinstance(s.get("sessions"), dict) else s
+    print(int(ent.get("firedPct",0)), int(ent.get("lastPct",0)),
           str(s.get("t5h","false")).lower(), int(s.get("last5hResetsAt",0)),
-          str(s.get("tWeek","false")).lower(), int(s.get("lastWeekResetsAt",0)),
-          str(s.get("sessionId","")))
+          str(s.get("tWeek","false")).lower(), int(s.get("lastWeekResetsAt",0)))
 except Exception:
     print("0 0 false 0 false 0")
 PY
@@ -599,11 +606,8 @@ THRESHOLDS=${THRESHOLDS:-70 85 95}
 min_threshold=${THRESHOLDS%% *}
 is_reset=false
 [ "$last_pct" -gt 20 ] && [ "$PCT" -lt 5 ] && is_reset=true
-# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle.
-# Same session only: this file is per project, and a second session sitting at a low pct
-# is not a compaction of this one - without the check the two re-fire each other forever.
-SESSION_ID=${SESSION_ID//[^A-Za-z0-9_-]/}
-[ "$SESSION_ID" = "$last_session" ] && [ "$last_pct" -ge "$min_threshold" ] && [ "$PCT" -lt $(( min_threshold - 20 )) ] && is_reset=true
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
+[ "$last_pct" -ge "$min_threshold" ] && [ "$PCT" -lt $(( min_threshold - 20 )) ] && is_reset=true
 [ "$is_reset" = "true" ] && fired_pct=0
 
 # Fire the highest newly-crossed threshold only: a jump across several boundaries
@@ -650,11 +654,18 @@ fi
 
 if command -v python3 &>/dev/null; then
     python3 -c "
-import json, os
+import json, os, time
+now = int(time.time())
+try:
+    with open('$STATE_FILE') as f: sessions = json.load(f).get('sessions')
+except Exception:
+    sessions = None
+if not isinstance(sessions, dict): sessions = {}
+sessions['$SESSION_KEY'] = {'firedPct': $fired_pct, 'lastPct': $PCT, 'seenAt': now}
+# Sessions not seen for 30 days are gone for good; drop them so the file cannot grow forever
+sessions = {k: v for k, v in sessions.items() if isinstance(v, dict) and now - int(v.get('seenAt', 0)) <= 2592000}
 s = {
-    'firedPct': $fired_pct,
-    'sessionId': '$SESSION_ID',
-    'lastPct': $PCT,
+    'sessions': sessions,
     't5h': $( [ "$t5h" = "true" ] && echo 'True' || echo 'False' ),
     'last5hResetsAt': $last_5h_resets_at,
     'tWeek': $( [ "$tweek" = "true" ] && echo 'True' || echo 'False' ),

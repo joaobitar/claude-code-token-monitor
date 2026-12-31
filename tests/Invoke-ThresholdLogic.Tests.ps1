@@ -72,7 +72,7 @@ BeforeAll {
 
         # Seed state file
         if ($InitialState) {
-            $InitialState | ConvertTo-Json | Out-File $Script:StateFile -Encoding UTF8 -Force
+            $InitialState | ConvertTo-Json -Depth 5 | Out-File $Script:StateFile -Encoding UTF8 -Force
         } elseif (-not $KeepState -and (Test-Path $Script:StateFile)) {
             Remove-Item $Script:StateFile -Force
         }
@@ -101,9 +101,13 @@ BeforeAll {
         $proc.StandardOutput.ReadToEnd() | Out-Null
         $proc.WaitForExit(15000) | Out-Null
 
-        # Read resulting state
+        # Read resulting state. Context thresholds are tracked per session, under
+        # sessions.<session_id> ("_" when the payload has none): return that entry.
         if (Test-Path $Script:StateFile) {
-            return Get-Content $Script:StateFile -Raw | ConvertFrom-Json
+            $st  = Get-Content $Script:StateFile -Raw | ConvertFrom-Json
+            $sid = if ($SessionId) { $SessionId } else { "_" }
+            if ($st.sessions) { return $st.sessions.$sid }
+            return $st
         }
         return $null
     }
@@ -289,9 +293,33 @@ Describe "Threshold logic - two sessions sharing one project" {
         (Invoke-MonitorWithState -SessionId 'session-a' -Pct 86).firedPct | Should -Be 85
         Remove-Item $Script:PendingMarker -Force
 
-        (Invoke-MonitorWithState -KeepState -SessionId 'session-b' -Pct 10).firedPct | Should -Be 85
+        (Invoke-MonitorWithState -KeepState -SessionId 'session-b' -Pct 10).firedPct | Should -Be 0
         (Invoke-MonitorWithState -KeepState -SessionId 'session-a' -Pct 86).firedPct | Should -Be 85
         $Script:PendingMarker | Should -Not -Exist
+    }
+
+    It "a second session opening at 0% does not make the first one fire again" {
+        # With refreshInterval both sessions refresh every 10 s: if the fresh one reset
+        # the shared state, the busy one would re-save CONTEXT.md on every tick.
+        (Invoke-MonitorWithState -SessionId 'session-a' -Pct 75).firedPct | Should -Be 70
+        Remove-Item $Script:PendingMarker -Force
+
+        Invoke-MonitorWithState -KeepState -SessionId 'session-b' -Pct 0 | Out-Null
+        (Invoke-MonitorWithState -KeepState -SessionId 'session-a' -Pct 75).firedPct | Should -Be 70
+        $Script:PendingMarker | Should -Not -Exist
+    }
+
+    It "forgets sessions not seen for 30 days, keeps recent ones" {
+        $now = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $seed = @{ sessions = @{
+            'gone'   = @{ firedPct = 70; lastPct = 75; seenAt = $now - 40 * 86400 }
+            'recent' = @{ firedPct = 85; lastPct = 86; seenAt = $now - 86400 }
+        } }
+        Invoke-MonitorWithState -InitialState $seed -SessionId 'session-a' -Pct 10 | Out-Null
+        $names = (Get-Content $Script:StateFile -Raw | ConvertFrom-Json).sessions.PSObject.Properties.Name
+        $names | Should -Contain 'recent'
+        $names | Should -Contain 'session-a'
+        $names | Should -Not -Contain 'gone'
     }
 
     It "the same session dropping after a compaction still re-arms" {

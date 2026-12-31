@@ -1,15 +1,16 @@
 ﻿---
-trigger: threshold_85pct_used
-saved_at: 2026-12-31T16:15:09Z
+trigger: manual
+saved_at: 2026-12-31T16:34:00Z
 ---
 
 # Context -- token_monitor
 
-> Saved at: 2026-12-31T16:15:09Z
-> Trigger: threshold_85pct_used
+> Saved at: 2026-12-31T16:34:00Z
+> Trigger: manual
 
 ## Git Log (last 15)
 ```
+eb33183 docs: v3.9 ÔÇö subagent models in the status bar; cheaper subagent scan
 83124dc feat(sh): subagent models in the bash status bar (python path)
 7c045e8 feat: refresh the status line every 10s so subagent models stay current
 b977fbc feat: show the models of running subagents in the status bar
@@ -24,20 +25,22 @@ d52ca1a feat: configurable context thresholds, re-armed after a compaction
 111abb5 docs: implementation plan for v3.8 autocompact window
 ac9fcf3 docs: design for v3.8 ÔÇö measure context against the autocompact trigger
 4048df9 feat: v3.7 ÔÇö weekly rate-limit alert and monitor-only install mode
-ce388a4 feat: v3.6 ÔÇö CONTEXT.md gets real content at thresholds, not placeholders
 ```
 
 ## Pending Changes
 ```
- .claude/hooks/statusline-monitor.ps1 |  28 ++++----
- .claude/settings.json                |   9 +--
- CLAUDE.md                            |  21 +++++-
- CONTEXT.md                           | 123 +++++++++++++++++++++--------------
- README.md                            |  19 +++++-
- install-v3.ps1                       |  28 ++++----
- install-v3.sh                        |   7 +-
- tests/README.md                      |   3 +-
- 8 files changed, 148 insertions(+), 90 deletions(-)
+ .claude/hooks/statusline-monitor.ps1               | 46 ++++++++++++----
+ .claude/settings.json                              |  9 +--
+ CLAUDE.md                                          |  7 +--
+ CONTEXT.md                                         | 64 +++++++++-------------
+ README.md                                          |  4 +-
+ .../specs/2026-12-31-subagent-models-design.md     |  4 ++
+ install-v3.ps1                                     | 46 ++++++++++++----
+ install-v3.sh                                      | 39 ++++++++-----
+ tests/Invoke-SubagentModels.Tests.ps1              |  8 +++
+ tests/Invoke-ThresholdLogic.Tests.ps1              | 36 ++++++++++--
+ tests/README.md                                    |  2 +-
+ 11 files changed, 173 insertions(+), 92 deletions(-)
 ```
 
 ## Git Status
@@ -49,8 +52,11 @@ ce388a4 feat: v3.6 ÔÇö CONTEXT.md gets real content at thresholds, not placeh
  M CLAUDE.md
  M CONTEXT.md
  M README.md
+ M docs/superpowers/specs/2026-12-31-subagent-models-design.md
  M install-v3.ps1
  M install-v3.sh
+ M tests/Invoke-SubagentModels.Tests.ps1
+ M tests/Invoke-ThresholdLogic.Tests.ps1
  M tests/README.md
 ```
 
@@ -67,16 +73,16 @@ O que a v3.8 entregou:
 
 ## In Progress
 
-**v3.9 — modelos dos subagentes na barra**, implementada na branch `feat/v3.9-subagent-models` (não mergeada, não pushada). Suíte: 200/200. Docs da v3.9 (README, CLAUDE.md, tests/README.md, este arquivo) e um ajuste de desempenho no hook estão **modificados e ainda sem commit** — é o passo 5 da Task 4 do plano, à espera da suíte completa terminar. Falta depois: revisão final independente da branch e a confirmação do usuário de que a barra dele mostra `Fable 5.2 + Haiku` com um subagente Haiku rodando.
+**v3.9 — modelos dos subagentes na barra**: implementada, revisada e corrigida na branch `feat/v3.9-subagent-models` (não mergeada, não pushada). Suíte: 203/203. O usuário confirmou em sessão real que a barra mostra o modelo do subagente. **Falta só a decisão de integração da branch** (merge local, PR ou manter).
 
 O que a v3.9 faz:
 
-1. **Sufixo de subagentes no segmento de modelo** (`b977fbc`): `Get-SubagentModelSuffix` em `.claude/hooks/statusline-monitor.ps1` lê `<transcript_path sem .jsonl>\subagents\agent-<id>.meta.json` e acrescenta os modelos dos subagentes ainda rodando: `Fable 5.2 + 2x Haiku 5.5`. "Rodando" = sem `finished: true` e meta ou `.jsonl` modificado nos últimos 15 minutos.
-2. **`refreshInterval: 10` no `statusLine`** (`7c045e8`): gravado pelos dois instaladores, nos dois modos. Sem timer a barra só reexecuta em evento da sessão principal.
+1. **Sufixo de subagentes no segmento de modelo** (`b977fbc`, ajuste de desempenho em `eb33183`): `Get-SubagentModelSuffix` em `.claude/hooks/statusline-monitor.ps1` lê `<transcript_path sem .jsonl>\subagents\agent-<id>.meta.json` e acrescenta os modelos dos subagentes ainda rodando: `Fable 5.2 + 2x Haiku 5.5`. "Rodando" = sem `finished: true` e meta ou `.jsonl` modificado nos últimos 15 minutos.
+2. **`refreshInterval: 10` no `statusLine`** (`7c045e8`): gravado pelos dois instaladores, nos dois modos.
 3. **Mesma lógica no caminho python do `statusline-monitor.sh`** (`83124dc`); o fallback jq mostra só o modelo principal.
-4. Verificado com dados reais: uma cópia do hook apontada para o transcript desta sessão mostrou `Fable 5.2 + Haiku` enquanto um subagente Haiku rodava.
+4. **Correção da revisão final**: estado dos thresholds de contexto passou a ser **por sessão** (`sessions.<session_id>` = `{firedPct, lastPct, seenAt}` em `threshold-state.json`), nos dois hooks. Motivo: com o timer de 10 s, duas sessões abertas no mesmo projeto zeravam o estado uma da outra pela regra de "nova sessão" e o save de `CONTEXT.md` redisparava sem parar. Mais um teste que fixa o caso do subagente rodando há mais de 15 minutos.
 
-O `.claude/settings.json` local (não commitado) ganhou `"refreshInterval": 10` para o teste em sessão real.
+O `.claude/settings.json` local (não commitado) ganhou `"refreshInterval": 10`.
 
 ## Technical Decisions
 
@@ -117,17 +123,17 @@ O `.claude/settings.json` local (não commitado) ganhou `"refreshInterval": 10` 
 
 ## Next Steps
 
-1. Revisão final independente da branch `feat/v3.9-subagent-models`; corrigir o que for Crítico/Importante.
-2. Usuário confirmar o que a barra mostra com um subagente rodando.
-3. Decidir integração da branch (merge local, PR ou manter) e o push de `master` (9 commits locais da v3.8).
-4. Exercitar o fallback jq do `statusline-monitor.sh` numa máquina com `jq`.
+1. Decidir integração da branch `feat/v3.9-subagent-models` e o push de `master` (9 commits locais da v3.8).
+2. Menores da revisão da v3.9, adiados (ver Known Issues).
+3. Exercitar o fallback jq do `statusline-monitor.sh` numa máquina com `jq`.
 
 ## Known Issues
 
 - Três arquivos seguem modificados e fora dos commits, por serem alterações locais do usuário: `.claude/settings.json` (paths absolutos de instalação local), `.claude/hooks/post-worktree-sync.ps1`, `.claude/hooks/pre-compact.ps1`.
+- Menores da revisão final da v3.9, adiados: ids de Bedrock/Vertex ficam ilegíveis em `Format-ModelName` (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`); o hook grava o state antes do marcador, então um cancelamento pelo timer entre os dois perderia o pedido de save (não reproduzido); `threshold-state.json` é regravado a cada 10 s mesmo sem mudança; a linha `CONTEXT.md saved at` some em até 10 s; `transcript_path` em UNC inacessível trava a barra ~10 s; o caminho python do `.sh` não tem teste automatizado; `CLAUDE.md` ainda diz que o hook roda "a cada mensagem"; o `.claude/settings.json` commitado não tem `refreshInterval`.
 - O formato `subagents/agent-<id>.meta.json` é interno do Claude Code (2.1.358), sem documentação: pode mudar e a barra voltaria a mostrar só o modelo principal. Com alias na chamada, a barra mostra `Haiku` sem versão.
 - Latência da v3.9: sem subagente ativo, igual à `master`; com 200 metas antigos + 2 ativos, +45 a +80 ms por refresh (acima do orçamento de +50 ms do plano no pior caso; aceito porque só custa enquanto há subagente ativo).
-- Sobraram dois diretórios temporários de verificação do `.sh` que uma checagem de segurança não me deixou apagar no mesmo comando: `/tmp/tmp.NHRWUmxEOC` e `/tmp/tmp.WOyBTmVttc` (caminhos do Git Bash).
+- Sobraram dois diretórios temporários de verificação do `.sh` que uma checagem de segurança não me deixou apagar no mesmo comando: `/tmp/tmp.NHRWUmxEOC` , `/tmp/tmp.WOyBTmVttc` e `/tmp/tmp.GHJ51dsppO` (caminhos do Git Bash).
 - Fallback jq do `statusline-monitor.sh` (resolução do gatilho, thresholds) nunca rodou: `jq` não está instalado nesta máquina.
 - A flag `--autocompact` da linha de comando não é visível para o status line; só `/autocompact`, settings e a variável de ambiente.
 - Menores da revisão final da v3.8, adiados: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` é interpretada com as regras das settings (na doc, um número solto na env var são tokens, com piso de 100k); um valor inválido em outra chave numérica do `monitor-config.json` faz `context_thresholds_pct` cair no default; `autocompact_buffer_tokens` negativo é aceito; a regra de rearme não cobre menor threshold < 25 nem queda em dois passos (96 → 55 → 30); o teste de settings malformado só quebra o último arquivo lido; no fallback jq, `jq.exe` nativo no Git Bash emite CRLF e um buffer não inteiro quebra a aritmética.
@@ -135,5 +141,5 @@ O `.claude/settings.json` local (não commitado) ganhou `"refreshInterval": 10` 
 - Pester 5.7.1 mora no OneDrive como placeholder: com o cliente OneDrive fechado, `Import-Module Pester` falha. Foi aberto nesta sessão (`OneDrive.exe /background`) e segue aberto.
 
 ---
-Last updated: 2026-12-31T16:15:09Z
-Generated by Claude Code Token Monitor (threshold_85pct_used)
+Last updated: 2026-12-31T16:34:00Z
+Generated by Claude Code Token Monitor (manual)

@@ -184,15 +184,30 @@ if (Test-Path $saveDoneFile) {
 }
 
 $stateFile = Join-Path $claudeDir "threshold-state.json"
-# firedPct = highest context threshold already fired in this cycle (0 = none)
-$sessionId = if ($json.session_id) { [string]$json.session_id } else { "" }
-$state = @{ firedPct = 0; lastPct = 0; sessionId = ""; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
+# firedPct = highest context threshold already fired in this cycle (0 = none).
+# firedPct/lastPct are kept per session_id under "sessions": the file is per project,
+# and two sessions open in the same project must not reset or re-fire each other -
+# with refreshInterval they would do it every few seconds. Rate limits are account-wide,
+# so their keys stay global.
+$sessionKey = if ($json.session_id) { [string]$json.session_id } else { "_" }
+$sessions   = @{}
+$state = @{ firedPct = 0; lastPct = 0; t5h = $false; last5hResetsAt = 0; tWeek = $false; lastWeekResetsAt = 0 }
 if (Test-Path $stateFile) {
     try {
         $s = Get-Content $stateFile -Raw | ConvertFrom-Json
-        if ($null -ne $s.firedPct)       { $state.firedPct       = [int]$s.firedPct }
-        if ($null -ne $s.sessionId)      { $state.sessionId      = [string]$s.sessionId }
-        if ($null -ne $s.lastPct)        { $state.lastPct        = [int]$s.lastPct }
+        if ($null -ne $s.sessions) {
+            foreach ($p in $s.sessions.PSObject.Properties) {
+                $sessions[$p.Name] = @{ firedPct = [int]$p.Value.firedPct; lastPct = [int]$p.Value.lastPct; seenAt = [long]$p.Value.seenAt }
+            }
+            if ($sessions.ContainsKey($sessionKey)) {
+                $state.firedPct = $sessions[$sessionKey].firedPct
+                $state.lastPct  = $sessions[$sessionKey].lastPct
+            }
+        } else {
+            # File written before v3.9 (top-level firedPct/lastPct): it becomes this session's state
+            if ($null -ne $s.firedPct)   { $state.firedPct       = [int]$s.firedPct }
+            if ($null -ne $s.lastPct)    { $state.lastPct        = [int]$s.lastPct }
+        }
         if ($null -ne $s.t5h)            { $state.t5h            = [bool]$s.t5h }
         if ($null -ne $s.last5hResetsAt) { $state.last5hResetsAt = [long]$s.last5hResetsAt }
         if ($null -ne $s.tWeek)            { $state.tWeek            = [bool]$s.tWeek }
@@ -203,10 +218,8 @@ if (Test-Path $stateFile) {
 $thresholds   = $cfg.context_thresholds_pct
 $minThreshold = $thresholds[0]
 $isNewSession = ($state.lastPct -gt 20) -and ($pct -lt 5)
-# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle.
-# Same session only: this file is per project, and a second session sitting at a low pct
-# is not a compaction of this one - without the check the two re-fire each other forever.
-$isCompacted  = ($sessionId -eq $state.sessionId) -and ($state.lastPct -ge $minThreshold) -and ($pct -lt ($minThreshold - 20))
+# A compaction (or raising /autocompact mid-session) drops pct sharply and opens room for a new cycle
+$isCompacted  = ($state.lastPct -ge $minThreshold) -and ($pct -lt ($minThreshold - 20))
 if ($isNewSession -or $isCompacted) { $state.firedPct = 0 }
 
 # Fire the highest newly-crossed threshold only: a jump across several boundaries
@@ -218,7 +231,6 @@ if ($crossed -and $crossed -gt $state.firedPct) {
     $trigger = "threshold_${crossed}pct_used"
 }
 $state.lastPct = $pct
-$state.sessionId = $sessionId
 
 # -- 5h rate-limit threshold (default 96%, configurable via rate_limit_5h_threshold_pct) --
 # A new 5h window is detected by resets_at changing; that's what re-arms t5h,
@@ -248,7 +260,17 @@ if ($cfg.save_on_weekly_threshold -and $pctWeek -ge $cfg.rate_limit_weekly_thres
 }
 
 if (-not (Test-Path $claudeDir)) { New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null }
-$state | ConvertTo-Json | Out-File $stateFile -Encoding UTF8 -Force
+$nowEpoch = [long][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$sessions[$sessionKey] = @{ firedPct = $state.firedPct; lastPct = $state.lastPct; seenAt = $nowEpoch }
+# Sessions not seen for 30 days are gone for good; drop them so the file cannot grow forever
+foreach ($k in @($sessions.Keys)) { if ($nowEpoch - $sessions[$k].seenAt -gt 2592000) { $sessions.Remove($k) } }
+[ordered]@{
+    sessions         = $sessions
+    t5h              = $state.t5h
+    last5hResetsAt   = $state.last5hResetsAt
+    tWeek            = $state.tWeek
+    lastWeekResetsAt = $state.lastWeekResetsAt
+} | ConvertTo-Json -Depth 4 | Out-File $stateFile -Encoding UTF8 -Force
 
 $pendingCtxFile = Join-Path $claudeDir "pending-context-save.json"
 
